@@ -2,7 +2,7 @@
 
 ## What this plugin can do
 
-`dsh-idea-plugin` runs inside your DSH Host process with the permissions of your
+`dsh-idea-falsh` runs inside your DSH Host process with the permissions of your
 user account. Being explicit about that is more useful than a promise:
 
 - It **reads files** under the directory you point the panel at (the root box, or
@@ -12,14 +12,14 @@ user account. Being explicit about that is more useful than a promise:
   `execFile` with a fixed argv array — no shell, no user text as a command.
 - It **makes no network requests** and sends no telemetry.
 - It **writes** only its own index cache under the OS cache directory
-  (`%LOCALAPPDATA%\dsh-idea-plugin\index` on Windows,
+  (`%LOCALAPPDATA%\dsh-idea-falsh\index` on Windows,
   `$XDG_CACHE_HOME`/`~/.cache` elsewhere).
 
 It does not write to repositories, execute build tools, or install anything.
 
 ## The request fence
 
-All HTTP endpoints live under `/dsh-idea-plugin/api` and refuse every request that
+All HTTP endpoints live under `/dsh-idea-falsh/api` and refuse every request that
 the Host's own `connection.requestRejection` does not accept. When that service
 is absent the route **fails closed** with 403: hand-rolled header checks are
 forgeable by any local process, so no request is served without it.

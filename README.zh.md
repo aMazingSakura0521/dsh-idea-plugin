@@ -1,4 +1,4 @@
-# dsh-idea-plugin
+# dsh-idea-falsh
 
 **IDEA 式的类检索、文件检索和只读 Git 浏览器，做成 DSH 右侧栏面板，和 `dsh-ide` 并排。**
 
@@ -24,13 +24,13 @@ flowchart LR
   end
 
   subgraph Host["宿主半 — lib/（Node，跑在 DSH 里）"]
-    API["POST /dsh-idea-plugin/api/*<br/>围栏 → 路由 → JSON"]
+    API["POST /dsh-idea-falsh/api/*<br/>围栏 → 路由 → JSON"]
     Idx["indexer.js<br/>解析 · 缓存 · 监听 · 排序"]
     Git["git.js<br/>execFile，只读 argv"]
     Env["preflight.js<br/>环境预检"]
   end
 
-  Cache[("索引缓存<br/>%LOCALAPPDATA%/dsh-idea-plugin/index")]
+  Cache[("索引缓存<br/>%LOCALAPPDATA%/dsh-idea-falsh/index")]
   Src[("根目录下的 .java / 任意文件")]
   GitBin["git（PATH）"]
 
@@ -123,26 +123,26 @@ stateDiagram-v2
 
 1. 打开 DSH 的 **设置 → 插件**；
 2. 选择 **安装第三方插件 → 从本地目录**；
-3. 指向本仓库的克隆目录，例如 `~/projects/dsh-idea-plugin`；
+3. 指向本仓库的克隆目录，例如 `~/projects/dsh-idea-falsh`；
 4. 启用后刷新页面（**菜单 → 刷新页面**；桌面窗口不响应 `F5`）。
 
 ### 2. 手动 link 进 profile
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
 cd ~/.dsh/profiles/desktop            # 你的 profile 目录
-pnpm add link:$HOME/projects/dsh-idea-plugin
+pnpm add link:$HOME/projects/dsh-idea-falsh
 ```
 
-再把 `"dsh-idea-plugin"` 加进该 profile `package.json` 的 `dsh.profile.bundles` 数组（放在任意位置），然后重启 DSH。
+再把 `"dsh-idea-falsh"` 加进该 profile `package.json` 的 `dsh.profile.bundles` 数组（放在任意位置），然后重启 DSH。
 
 ### 3. 从打包的 tarball 安装
 
 ```bash
-cd dsh-idea-plugin && npm pack        # 生成 dsh-idea-plugin-1.0.0.tgz
+cd dsh-idea-falsh && npm pack        # 生成 dsh-idea-falsh-1.0.0.tgz
 ```
 
-用插件管理器的「从文件安装」选中它，或 `pnpm add file:./dsh-idea-plugin-1.0.0.tgz` 并同样补 `dsh.profile.bundles`。
+用插件管理器的「从文件安装」选中它，或 `pnpm add file:./dsh-idea-falsh-1.0.0.tgz` 并同样补 `dsh.profile.bundles`。
 
 > 依赖随插件一起走：唯一运行时依赖是 [`java-parser`](https://github.com/jhipster/prettier-java)（Apache-2.0，约 257 KB，纯 JavaScript）。没有原生模块、没有外部二进制、不需要 JDK。
 
@@ -203,7 +203,7 @@ cd dsh-idea-plugin && npm pack        # 生成 dsh-idea-plugin-1.0.0.tgz
 - **不写你的仓库** —— `git` 以 `execFile('git', argv)` 调用（无 shell），`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`，只用 `rev-parse` / `status` / `log` / `diff` 这些只读子命令。
 - **文件读取有围栏** —— 必须是**相对工作区根目录**的路径，规范化后仍需在根目录内（拒绝 `..` 与绝对路径），必须是文本扩展名（`.jar` / `.png` 等在读字节前就以 415 拒绝），且上限 1 MiB / 4000 行。
 - **信任模型** —— 面板可以读你在根目录框里填的任何目录，所以它的权限和 DSH 进程的账号一样大。这是刻意的：指到一个大源码树正是它的用途；但它不能写。
-- **持久化内容** —— 只有上面的索引缓存（Windows 在 `%LOCALAPPDATA%\dsh-idea-plugin\index`，其它平台在 `$XDG_CACHE_HOME` 或 `~/.cache`）。
+- **持久化内容** —— 只有上面的索引缓存（Windows 在 `%LOCALAPPDATA%\dsh-idea-falsh\index`，其它平台在 `$XDG_CACHE_HOME` 或 `~/.cache`）。
 
 ## 限制
 
@@ -222,17 +222,17 @@ cd dsh-idea-plugin && npm pack        # 生成 dsh-idea-plugin-1.0.0.tgz
 | 显示「不是 Git 仓库」 | 把根目录指到仓库内的目录。 |
 | 第一次搜索很慢 | 首次索引要解析所有文件（约 1.4 MB/s），之后启动读缓存不到 1 秒。 |
 | 找不到预期的类 | 检查面板根目录：它一次只索引一个工程，指到包含该类的模块。 |
-| 想彻底重来 | 停掉 DSH，删除 `%LOCALAPPDATA%\dsh-idea-plugin\index`（或对应缓存路径），重启。 |
+| 想彻底重来 | 停掉 DSH，删除 `%LOCALAPPDATA%\dsh-idea-falsh\index`（或对应缓存路径），重启。 |
 
 ## 卸载
 
-设置 → 插件 → `dsh-idea-plugin` → **停止并移除**，然后刷新页面。手工方式：在 profile 里 `pnpm remove dsh-idea-plugin`，删掉 `dsh.profile.bundles` 里的那一行，重启。之后可以删除索引缓存目录。
+设置 → 插件 → `dsh-idea-falsh` → **停止并移除**，然后刷新页面。手工方式：在 profile 里 `pnpm remove dsh-idea-falsh`，删掉 `dsh.profile.bundles` 里的那一行，重启。之后可以删除索引缓存目录。
 
 ## 开发
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
-cd dsh-idea-plugin
+git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
+cd dsh-idea-falsh
 npm install            # 只有 java-parser
 npm test               # 三套离线自测：宿主半、浏览器半、快捷键
 npm run lint           # 对每个入口跑 node --check

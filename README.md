@@ -1,4 +1,4 @@
-# dsh-idea-plugin
+# dsh-idea-falsh
 
 **IDEA-style class and file search, plus a read-only Git explorer, in the
 [DeepSeek Harness](https://github.com/deepseek-ai) right sidebar.**
@@ -44,13 +44,13 @@ flowchart LR
   end
 
   subgraph Host["Host half: lib/, runs inside DSH"]
-    API["POST /dsh-idea-plugin/api/*<br/>fence -> route -> JSON"]
+    API["POST /dsh-idea-falsh/api/*<br/>fence -> route -> JSON"]
     Idx["indexer.js<br/>parse, cache, watch, rank"]
     Git["git.js<br/>execFile, read-only argv"]
     Env["preflight.js<br/>what this install is missing"]
   end
 
-  Cache[("index cache<br/>%LOCALAPPDATA%/dsh-idea-plugin/index")]
+  Cache[("index cache<br/>%LOCALAPPDATA%/dsh-idea-falsh/index")]
   Src[(".java and any other file<br/>under the panel root")]
   GitBin["git on PATH"]
 
@@ -156,29 +156,29 @@ The plugin is a Cordis *bundle*: a host half (`lib/index.js`) plus a browser hal
 
 1. Open **Settings -> Plugins** in DSH.
 2. Choose **install a third-party plugin -> from a local directory**.
-3. Point it at your clone of this repository, e.g. `~/projects/dsh-idea-plugin`.
+3. Point it at your clone of this repository, e.g. `~/projects/dsh-idea-falsh`.
 4. Enable it, then reload the page (**menu -> Reload page**; the desktop window
    does not respond to `F5`).
 
 ### 2. Link it into a profile by hand
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
 cd ~/.dsh/profiles/desktop            # your profile directory
-pnpm add link:$HOME/projects/dsh-idea-plugin
+pnpm add link:$HOME/projects/dsh-idea-falsh
 ```
 
-Then add `"dsh-idea-plugin"` to the `dsh.profile.bundles` array in that profile's
+Then add `"dsh-idea-falsh"` to the `dsh.profile.bundles` array in that profile's
 `package.json` (anywhere in the array) and restart DSH.
 
 ### 3. From a packed tarball
 
 ```bash
-cd dsh-idea-plugin && npm pack        # produces dsh-idea-plugin-1.0.0.tgz
+cd dsh-idea-falsh && npm pack        # produces dsh-idea-falsh-1.0.0.tgz
 ```
 
 Install that tarball through the plugin manager's "from a file" option, or with
-`pnpm add file:./dsh-idea-plugin-1.0.0.tgz` plus the same `dsh.profile.bundles`
+`pnpm add file:./dsh-idea-falsh-1.0.0.tgz` plus the same `dsh.profile.bundles`
 entry as above.
 
 ## Usage
@@ -278,7 +278,7 @@ view does not re-walk a large tree.
   so it is as powerful as the account DSH runs as. That is deliberate: pointing it
   at a large source tree is the whole point. It cannot write.
 - **What it stores** — the index caches above
-  (`%LOCALAPPDATA%\dsh-idea-plugin\index` on Windows, `$XDG_CACHE_HOME` or
+  (`%LOCALAPPDATA%\dsh-idea-falsh\index` on Windows, `$XDG_CACHE_HOME` or
   `~/.cache` elsewhere) and nothing else.
 
 ## Limitations
@@ -302,20 +302,20 @@ view does not re-walk a large tree.
 | Search is slow the first time | The first index build parses every file (about 1.4 MB/s). Later starts load the cache in under a second. |
 | A class you expect is missing | Check the panel's root: it indexes one project at a time. Point it at the module that contains the class. |
 | An environment warning appears | The banner names the check and the command that fixes it; see [Environment check](#environment-check). |
-| Want a clean slate | Stop DSH, delete `%LOCALAPPDATA%\dsh-idea-plugin\index` (or the equivalent cache path), restart. |
+| Want a clean slate | Stop DSH, delete `%LOCALAPPDATA%\dsh-idea-falsh\index` (or the equivalent cache path), restart. |
 
 ## Uninstall
 
-Settings -> Plugins -> `dsh-idea-plugin` -> **Stop and remove**, then reload the
-page. By hand: `pnpm remove dsh-idea-plugin` in the profile, delete the
-`"dsh-idea-plugin"` entry from `dsh.profile.bundles`, and restart. The index cache
+Settings -> Plugins -> `dsh-idea-falsh` -> **Stop and remove**, then reload the
+page. By hand: `pnpm remove dsh-idea-falsh` in the profile, delete the
+`"dsh-idea-falsh"` entry from `dsh.profile.bundles`, and restart. The index cache
 directory can be deleted afterwards.
 
 ## Development
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
-cd dsh-idea-plugin
+git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
+cd dsh-idea-falsh
 npm install            # java-parser only
 npm test               # three offline suites: host, browser half, shortcuts
 npm run lint           # node --check on every entry point

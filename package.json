@@ -1,9 +1,9 @@
 {
-  "name": "dsh-idea-plugin",
+  "name": "dsh-idea-falsh",
   "version": "1.0.0",
   "description": "IDEA-style class and file search (Ctrl+Shift+N) plus a read-only Git explorer in the DSH right sidebar",
   "license": "MIT",
-  "author": "dsh-idea-plugin contributors",
+  "author": "dsh-idea-falsh contributors",
   "keywords": [
     "dsh",
     "deepseek-harness",
@@ -14,16 +14,17 @@
     "git",
     "code-search"
   ],
-  "homepage": "https://github.com/aMazingSakura0521/dsh-idea-plugin#readme",
+  "homepage": "https://github.com/aMazingSakura0521/dsh-idea-falsh#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/aMazingSakura0521/dsh-idea-plugin.git"
+    "url": "git+https://github.com/aMazingSakura0521/dsh-idea-falsh.git"
   },
   "bugs": {
-    "url": "https://github.com/aMazingSakura0521/dsh-idea-plugin/issues"
+    "url": "https://github.com/aMazingSakura0521/dsh-idea-falsh/issues"
   },
   "private": true,
   "type": "module",
+  "icon": "./icon.svg",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",

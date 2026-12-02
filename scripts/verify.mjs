@@ -50,7 +50,7 @@ const indexer = createIndexer({ cacheDirectory: join(tmpdir(), `dsh-idea-verify-
 async function call(api, { method = 'POST', url, body, authenticated = true, services = {}, index = indexer }) {
   const connection = authenticated === 'missing' ? undefined : { requestRejection: () => (authenticated ? undefined : 401) }
   const ctx = { get: (name) => (name === 'connection' ? connection : services[name]) }
-  const handler = createApi(ctx, '/dsh-idea-plugin/api', index)
+  const handler = createApi(ctx, '/dsh-idea-falsh/api', index)
   const response = fakeResponse()
   await handler.handle(fakeRequest(method, url, body), response)
   let json = null
@@ -147,20 +147,20 @@ const sessions = {
   },
 }
 
-const api = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', indexer)
+const api = createApi({ get: () => undefined }, '/dsh-idea-falsh/api', indexer)
 
 console.log('fence:')
-check('missing connection fails closed', (await call(api, { url: '/dsh-idea-plugin/api/health', authenticated: 'missing' })).status === 403)
-check('unauthenticated session is refused', (await call(api, { url: '/dsh-idea-plugin/api/health', authenticated: false })).status === 401)
+check('missing connection fails closed', (await call(api, { url: '/dsh-idea-falsh/api/health', authenticated: 'missing' })).status === 403)
+check('unauthenticated session is refused', (await call(api, { url: '/dsh-idea-falsh/api/health', authenticated: false })).status === 401)
 
 console.log('routing:')
-check('GET is refused', (await call(api, { method: 'GET', url: '/dsh-idea-plugin/api/health' })).status === 405)
-check('unknown route is 404', (await call(api, { url: '/dsh-idea-plugin/api/nope' })).status === 404)
+check('GET is refused', (await call(api, { method: 'GET', url: '/dsh-idea-falsh/api/health' })).status === 405)
+check('unknown route is 404', (await call(api, { url: '/dsh-idea-falsh/api/nope' })).status === 404)
 
 console.log('endpoints:')
-const health = await call(api, { url: '/dsh-idea-plugin/api/health' })
+const health = await call(api, { url: '/dsh-idea-falsh/api/health' })
 check('health answers', health.status === 200 && health.json.ok === true, JSON.stringify(health.json))
-const env = await call(api, { url: '/dsh-idea-plugin/api/env/check' })
+const env = await call(api, { url: '/dsh-idea-falsh/api/env/check' })
 check('env/check reports the parser and this node', env.status === 200
   && Array.isArray(env.json.checks)
   && env.json.checks.some((item) => item.id === 'parser' && item.status === 'ok')
@@ -169,17 +169,17 @@ check('env/check fails closed without a connection service', env.json.checks.som
 const bareEnv = await environment({ get: (name) => (name === 'fs' ? {} : undefined) }, indexer)
 check('missing services are reported, not guessed', bareEnv.ok === false
   && bareEnv.checks.some((item) => item.id === 'service_webServer' && item.status === 'fail'), JSON.stringify(bareEnv.checks.map((item) => `${item.id}:${item.status}`)))
-const scan = await call(api, { url: '/dsh-idea-plugin/api/scan', body: { root } })
+const scan = await call(api, { url: '/dsh-idea-falsh/api/scan', body: { root } })
 check('scan finds the Java file', scan.status === 200 && scan.json.files === 1, JSON.stringify(scan.json))
 check('scan skips build output', scan.status === 200 && scan.json.directories === 5, JSON.stringify(scan.json))
 check('scan reports bytes', scan.status === 200 && scan.json.bytes > 0, JSON.stringify(scan.json))
-check('relative root is rejected', (await call(api, { url: '/dsh-idea-plugin/api/scan', body: { root: 'C:relative' } })).status === 400)
-check('missing root is 404', (await call(api, { url: '/dsh-idea-plugin/api/scan', body: { root: join(root, 'nope') } })).status === 404)
-check('no root and no session is 400', (await call(api, { url: '/dsh-idea-plugin/api/scan', body: {} })).status === 400)
-const bySession = await call(api, { url: '/dsh-idea-plugin/api/scan', body: { sessionId: 's1' }, services: { sessions } })
+check('relative root is rejected', (await call(api, { url: '/dsh-idea-falsh/api/scan', body: { root: 'C:relative' } })).status === 400)
+check('missing root is 404', (await call(api, { url: '/dsh-idea-falsh/api/scan', body: { root: join(root, 'nope') } })).status === 404)
+check('no root and no session is 400', (await call(api, { url: '/dsh-idea-falsh/api/scan', body: {} })).status === 400)
+const bySession = await call(api, { url: '/dsh-idea-falsh/api/scan', body: { sessionId: 's1' }, services: { sessions } })
 check('session cwd is scanned when root is empty', bySession.status === 200 && bySession.json.files === 1, JSON.stringify(bySession.json))
-check('an explicit root wins over the session cwd', (await call(api, { url: '/dsh-idea-plugin/api/scan', body: { root, sessionId: 's1' }, services: { sessions } })).json.files === 1)
-check('unknown session is refused', (await call(api, { url: '/dsh-idea-plugin/api/scan', body: { sessionId: 's9' }, services: { sessions } })).status === 400)
+check('an explicit root wins over the session cwd', (await call(api, { url: '/dsh-idea-falsh/api/scan', body: { root, sessionId: 's1' }, services: { sessions } })).json.files === 1)
+check('unknown session is refused', (await call(api, { url: '/dsh-idea-falsh/api/scan', body: { sessionId: 's9' }, services: { sessions } })).status === 400)
 
 // ---- P1: read-only git -------------------------------------------------------
 // A throwaway repository with one commit, then one local modification.
@@ -208,7 +208,7 @@ writeFileSync(join(repo, 'mod-a', 'pom.xml'), '<project/>\n')
 writeFileSync(join(repo, 'mod-a', 'src', 'A.java'), 'class A {}\n')
 
 console.log('git:')
-const gitStatus = await call(api, { url: '/dsh-idea-plugin/api/git/status', body: { root: repo } })
+const gitStatus = await call(api, { url: '/dsh-idea-falsh/api/git/status', body: { root: repo } })
 check('status finds the repository', gitStatus.status === 200 && gitStatus.json.isRepo === true, JSON.stringify(gitStatus.json))
 check('status reports the modification', gitStatus.json.changes.some((c) => c.path === 'README.md'), JSON.stringify(gitStatus.json.changes))
 check('status reports the untracked file', gitStatus.json.changes.some((c) => c.path === 'New.java' && c.untracked === true), JSON.stringify(gitStatus.json.changes))
@@ -223,11 +223,11 @@ const plainRoot = outsideRepoDir()
 if (plainRoot === null) {
   console.log('  skip a non-repository check —every candidate sits inside a repository')
 } else {
-  const plain = await call(api, { url: '/dsh-idea-plugin/api/git/status', body: { root: plainRoot } })
+  const plain = await call(api, { url: '/dsh-idea-falsh/api/git/status', body: { root: plainRoot } })
   check('a non-repository is a state, not an error', plain.status === 200 && plain.json.isRepo === false, JSON.stringify(plain.json))
 }
 
-const gitModules = await call(api, { url: '/dsh-idea-plugin/api/git/modules', body: { root: repo } })
+const gitModules = await call(api, { url: '/dsh-idea-falsh/api/git/modules', body: { root: repo } })
 check('modules finds the repository', gitModules.status === 200 && gitModules.json.isRepo === true, JSON.stringify(gitModules.json))
 check(
   'modules include the root and the pom module',
@@ -235,17 +235,17 @@ check(
   JSON.stringify(gitModules.json.modules),
 )
 if (plainRoot !== null) {
-  const plainModules = await call(api, { url: '/dsh-idea-plugin/api/git/modules', body: { root: plainRoot } })
+  const plainModules = await call(api, { url: '/dsh-idea-falsh/api/git/modules', body: { root: plainRoot } })
   check('modules on a non-repository is a state, not an error', plainModules.status === 200 && plainModules.json.isRepo === false, JSON.stringify(plainModules.json))
 }
 
-const gitLog = await call(api, { url: '/dsh-idea-plugin/api/git/log', body: { root: repo, max: 5 } })
+const gitLog = await call(api, { url: '/dsh-idea-falsh/api/git/log', body: { root: repo, max: 5 } })
 check('log lists the commit', gitLog.status === 200 && gitLog.json.commits.length === 1 && gitLog.json.commits[0].subject === 'initial commit', JSON.stringify(gitLog.json.commits))
 const head = gitLog.json.commits[0]
-const gitDiff = await call(api, { url: '/dsh-idea-plugin/api/git/diff', body: { root: repo, commit: head.short } })
+const gitDiff = await call(api, { url: '/dsh-idea-falsh/api/git/diff', body: { root: repo, commit: head.short } })
 check('diff of a commit contains its patch', gitDiff.status === 200 && /^\+second line$/m.test(gitDiff.json.diff), JSON.stringify(gitDiff.json.diff).slice(0, 200))
-check('an option-shaped path is refused', (await call(api, { url: '/dsh-idea-plugin/api/git/diff', body: { root: repo, path: '--output=x' } })).status === 400)
-check('a bad commit id is refused', (await call(api, { url: '/dsh-idea-plugin/api/git/diff', body: { root: repo, commit: 'HEAD~1' } })).status === 400)
+check('an option-shaped path is refused', (await call(api, { url: '/dsh-idea-falsh/api/git/diff', body: { root: repo, path: '--output=x' } })).status === 400)
+check('a bad commit id is refused', (await call(api, { url: '/dsh-idea-falsh/api/git/diff', body: { root: repo, commit: 'HEAD~1' } })).status === 400)
 check('git keeps the body bound on diffs', gitDiff.status === 200 && typeof gitDiff.json.diff === 'string')
 
 // ---- P2: Java type index -----------------------------------------------------
@@ -254,7 +254,7 @@ async function waitForIndex(limitMs = 15000) {
   const started = Date.now()
   let last = null
   while (Date.now() - started < limitMs) {
-    const status = await call(api, { url: '/dsh-idea-plugin/api/index/status', body: { root } })
+    const status = await call(api, { url: '/dsh-idea-falsh/api/index/status', body: { root } })
     last = status.json
     if (last !== null && last.state === 'ready') return last
     if (last !== null && last.state === 'error') return last
@@ -264,21 +264,21 @@ async function waitForIndex(limitMs = 15000) {
 }
 
 console.log('index:')
-const indexStatus = await call(api, { url: '/dsh-idea-plugin/api/index/status', body: { root } })
+const indexStatus = await call(api, { url: '/dsh-idea-falsh/api/index/status', body: { root } })
 check('status waits for a first build', indexStatus.status === 200 && ['idle', 'building', 'ready'].includes(indexStatus.json.state), JSON.stringify(indexStatus.json))
-const firstSearch = await call(api, { url: '/dsh-idea-plugin/api/index/search', body: { root, query: 'Hello' } })
+const firstSearch = await call(api, { url: '/dsh-idea-falsh/api/index/search', body: { root, query: 'Hello' } })
 check('the first search returns a state, not a hang', firstSearch.status === 200 && ['building', 'ready'].includes(firstSearch.json.state), JSON.stringify(firstSearch.json))
 const ready = await waitForIndex()
 check('the background build reaches ready', ready !== null && ready.state === 'ready', JSON.stringify(ready))
 check('the index counts the Java file', ready !== null && ready.files === 1, JSON.stringify(ready))
-const hello = await call(api, { url: '/dsh-idea-plugin/api/index/search', body: { root, query: 'hello' } })
+const hello = await call(api, { url: '/dsh-idea-falsh/api/index/search', body: { root, query: 'hello' } })
 check('a camel-case query finds the class', hello.status === 200 && hello.json.results.some((r) => r.name === 'Hello' && r.kind === 'class'), JSON.stringify(hello.json.results))
-check('a meaningless query returns nothing', (await call(api, { url: '/dsh-idea-plugin/api/index/search', body: { root, query: 'zzzz' } })).json.results.length === 0)
-const preview = await call(api, { url: '/dsh-idea-plugin/api/index/preview', body: { root, file: 'src/main/java/demo/Hello.java', line: 2 } })
+check('a meaningless query returns nothing', (await call(api, { url: '/dsh-idea-falsh/api/index/search', body: { root, query: 'zzzz' } })).json.results.length === 0)
+const preview = await call(api, { url: '/dsh-idea-falsh/api/index/preview', body: { root, file: 'src/main/java/demo/Hello.java', line: 2 } })
 check('preview returns the declaration line', preview.status === 200 && preview.json.lines.some((line) => line.number === 2 && /class Hello/.test(line.text)), JSON.stringify(preview.json.lines))
-check('preview refuses an absolute path', (await call(api, { url: '/dsh-idea-plugin/api/index/preview', body: { root, file: join(root, 'src', 'main', 'java', 'demo', 'Hello.java') } })).status === 400)
-check('preview refuses an escape', (await call(api, { url: '/dsh-idea-plugin/api/index/preview', body: { root, file: '../outside.java' } })).status === 400)
-check('preview on a missing file is 404', (await call(api, { url: '/dsh-idea-plugin/api/index/preview', body: { root, file: 'src/Nope.java' } })).status === 404)
+check('preview refuses an absolute path', (await call(api, { url: '/dsh-idea-falsh/api/index/preview', body: { root, file: join(root, 'src', 'main', 'java', 'demo', 'Hello.java') } })).status === 400)
+check('preview refuses an escape', (await call(api, { url: '/dsh-idea-falsh/api/index/preview', body: { root, file: '../outside.java' } })).status === 400)
+check('preview on a missing file is 404', (await call(api, { url: '/dsh-idea-falsh/api/index/preview', body: { root, file: 'src/Nope.java' } })).status === 404)
 
 // ---- P2: IDEA-style startup indexing (no prompt, watcher patches one file) ----
 console.log('index lifecycle:')
@@ -287,12 +287,12 @@ for (const name of ['One', 'Two']) {
   writeFileSync(join(lifeRoot, `${name}.java`), `package demo;\n\npublic class ${name} {}\n`, 'utf8')
 }
 const lifeIndexer = createIndexer({ cacheDirectory: join(tmpdir(), `dsh-idea-verify-life-${String(process.pid)}`) })
-const started = await call(api, { url: '/dsh-idea-plugin/api/index/start', body: { root: lifeRoot }, index: lifeIndexer })
+const started = await call(api, { url: '/dsh-idea-falsh/api/index/start', body: { root: lifeRoot }, index: lifeIndexer })
 check('start kicks the build before any query', started.status === 200 && ['building', 'ready'].includes(started.json.state), JSON.stringify(started.json))
 async function waitLife(limitMs = 15000) {
   const startedAt = Date.now()
   while (Date.now() - startedAt < limitMs) {
-    const next = await call(api, { url: '/dsh-idea-plugin/api/index/status', body: { root: lifeRoot }, index: lifeIndexer })
+    const next = await call(api, { url: '/dsh-idea-falsh/api/index/status', body: { root: lifeRoot }, index: lifeIndexer })
     if (next.json.state === 'ready' && next.json.indexed >= 2) return next.json
     if (next.json.state === 'error') return next.json
     await new Promise((done) => setTimeout(done, 100))
@@ -303,25 +303,25 @@ const lifeReady = await waitLife()
 check('the started build reaches ready without asking', lifeReady !== null && lifeReady.state === 'ready' && lifeReady.total >= 2, JSON.stringify(lifeReady))
 writeFileSync(join(lifeRoot, 'Three.java'), 'package demo;\n\npublic class Three {}\n', 'utf8')
 await lifeIndexer.touch(lifeRoot, 'Three.java')
-const three = await call(api, { url: '/dsh-idea-plugin/api/index/search', body: { root: lifeRoot, query: 'Three' }, index: lifeIndexer })
+const three = await call(api, { url: '/dsh-idea-falsh/api/index/search', body: { root: lifeRoot, query: 'Three' }, index: lifeIndexer })
 check('a watched file is patched without a full rebuild', three.json.results.some((row) => row.name === 'Three'), JSON.stringify(three.json.results))
 rmSync(join(lifeRoot, 'One.java'), { force: true })
 await lifeIndexer.touch(lifeRoot, 'One.java')
-const gone = await call(api, { url: '/dsh-idea-plugin/api/index/search', body: { root: lifeRoot, query: 'One' }, index: lifeIndexer })
+const gone = await call(api, { url: '/dsh-idea-falsh/api/index/search', body: { root: lifeRoot, query: 'One' }, index: lifeIndexer })
 check('a deleted file stops answering', !gone.json.results.some((row) => row.name === 'One'), JSON.stringify(gone.json.results))
 rmSync(lifeRoot, { recursive: true, force: true, maxRetries: 5 })
 
 // ---- P2: the whole-file read behind an `idea-file` tab ----------------------
 console.log('index file:')
-const whole = await call(api, { url: '/dsh-idea-plugin/api/index/file', body: { root, file: 'src/main/java/demo/Hello.java', line: 2 } })
+const whole = await call(api, { url: '/dsh-idea-falsh/api/index/file', body: { root, file: 'src/main/java/demo/Hello.java', line: 2 } })
 check('file returns every line with numbers', whole.status === 200 && whole.json.lines.length === whole.json.total && whole.json.lines[1].number === 2, JSON.stringify(whole.json).slice(0, 300))
 check('file echoes the kind line', whole.status === 200 && whole.json.lines.some((row) => row.number === 2 && /class Hello/.test(row.text)))
 check('file keeps the declaration position', whole.status === 200 && whole.json.line === 2 && whole.json.total >= whole.json.lines.length)
-check('file refuses an absolute path', (await call(api, { url: '/dsh-idea-plugin/api/index/file', body: { root, file: join(root, 'src', 'main', 'java', 'demo', 'Hello.java') } })).status === 400)
-check('file refuses an escape', (await call(api, { url: '/dsh-idea-plugin/api/index/file', body: { root, file: '../outside.java' } })).status === 400)
-check('file on a missing file is 404', (await call(api, { url: '/dsh-idea-plugin/api/index/file', body: { root, file: 'src/Nope.java' } })).status === 404)
-check('file refuses a binary extension', (await call(api, { url: '/dsh-idea-plugin/api/index/file', body: { root, file: 'target/classes/app.jar' } })).status === 415)
-check('preview refuses a binary extension too', (await call(api, { url: '/dsh-idea-plugin/api/index/preview', body: { root, file: 'logo.png' } })).status === 415)
+check('file refuses an absolute path', (await call(api, { url: '/dsh-idea-falsh/api/index/file', body: { root, file: join(root, 'src', 'main', 'java', 'demo', 'Hello.java') } })).status === 400)
+check('file refuses an escape', (await call(api, { url: '/dsh-idea-falsh/api/index/file', body: { root, file: '../outside.java' } })).status === 400)
+check('file on a missing file is 404', (await call(api, { url: '/dsh-idea-falsh/api/index/file', body: { root, file: 'src/Nope.java' } })).status === 404)
+check('file refuses a binary extension', (await call(api, { url: '/dsh-idea-falsh/api/index/file', body: { root, file: 'target/classes/app.jar' } })).status === 415)
+check('preview refuses a binary extension too', (await call(api, { url: '/dsh-idea-falsh/api/index/preview', body: { root, file: 'logo.png' } })).status === 415)
 
 // ---- P2: IDEA-style matching, including path-qualified patterns ------------
 console.log('matching:')
@@ -356,15 +356,15 @@ writeFileSync(join(pageRoot, 'com', 'demo', 'Delta.java'), 'package com.demo;\n\
 mkdirSync(join(pageRoot, 'docs'), { recursive: true })
 writeFileSync(join(pageRoot, 'docs', 'notes.txt'), 'index fixture\n')
 const pageIndexer = createIndexer({ cacheDirectory: join(tmpdir(), `dsh-idea-paging-cache-${String(process.pid)}`) })
-const pageApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', pageIndexer)
+const pageApi = createApi({ get: () => undefined }, '/dsh-idea-falsh/api', pageIndexer)
 await pageIndexer.start(pageRoot)
 for (let at = 0; at < 80; at += 1) {
   const info = await pageIndexer.status(pageRoot)
   if (info.state === 'ready') break
   await new Promise((resolve) => setTimeout(resolve, 100))
 }
-const firstPage = await call(pageApi, { url: '/dsh-idea-plugin/api/index/search', body: { root: pageRoot, query: 'a', limit: 2, offset: 0 }, index: pageIndexer })
-const secondPage = await call(pageApi, { url: '/dsh-idea-plugin/api/index/search', body: { root: pageRoot, query: 'a', limit: 2, offset: 2 }, index: pageIndexer })
+const firstPage = await call(pageApi, { url: '/dsh-idea-falsh/api/index/search', body: { root: pageRoot, query: 'a', limit: 2, offset: 0 }, index: pageIndexer })
+const secondPage = await call(pageApi, { url: '/dsh-idea-falsh/api/index/search', body: { root: pageRoot, query: 'a', limit: 2, offset: 2 }, index: pageIndexer })
 check('a page returns the requested size', firstPage.status === 200 && firstPage.json.results.length === 2, JSON.stringify(firstPage.json.results))
 check('total is every match, not the page', firstPage.json.total > 2, String(firstPage.json.total))
 check(
@@ -374,7 +374,7 @@ check(
     && secondPage.json.results[0].fqcn !== firstPage.json.results[0].fqcn,
   JSON.stringify(secondPage.json.results),
 )
-const onlyInterfaces = await call(pageApi, { url: '/dsh-idea-plugin/api/index/search', body: { root: pageRoot, query: 'a', kinds: ['interface'] }, index: pageIndexer })
+const onlyInterfaces = await call(pageApi, { url: '/dsh-idea-falsh/api/index/search', body: { root: pageRoot, query: 'a', kinds: ['interface'] }, index: pageIndexer })
 check(
   'a kind filter keeps one declaration kind',
   onlyInterfaces.status === 200
@@ -383,13 +383,13 @@ check(
     && onlyInterfaces.json.total === 1,
   JSON.stringify(onlyInterfaces.json.results),
 )
-const onlyClasses = await call(pageApi, { url: '/dsh-idea-plugin/api/index/search', body: { root: pageRoot, query: 'a', kinds: ['class'] }, index: pageIndexer })
+const onlyClasses = await call(pageApi, { url: '/dsh-idea-falsh/api/index/search', body: { root: pageRoot, query: 'a', kinds: ['class'] }, index: pageIndexer })
 check(
   'a class filter excludes the other kinds',
   onlyClasses.status === 200 && onlyClasses.json.results.every((row) => row.kind === 'class'),
   JSON.stringify(onlyClasses.json.results),
 )
-const filePage = await call(pageApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: pageRoot, query: 'Alpha', limit: 1, offset: 0 }, index: pageIndexer })
+const filePage = await call(pageApi, { url: '/dsh-idea-falsh/api/index/files', body: { root: pageRoot, query: 'Alpha', limit: 1, offset: 0 }, index: pageIndexer })
 check(
   'the file search pages the walk and ranks by name',
   filePage.status === 200
@@ -398,7 +398,7 @@ check(
     && filePage.json.total >= 1,
   JSON.stringify(filePage.json.results),
 )
-const filePaths = await call(pageApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: pageRoot, query: 'txt', limit: 10, offset: 0 }, index: pageIndexer })
+const filePaths = await call(pageApi, { url: '/dsh-idea-falsh/api/index/files', body: { root: pageRoot, query: 'txt', limit: 10, offset: 0 }, index: pageIndexer })
 check(
   'the file search matches paths, not just Java files',
   filePaths.status === 200

@@ -6,7 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [1.0.0] — 2026-12-02
 
-First public release.
+First public release. The package ships as `dsh-idea-falsh` (renamed from
+`dsh-idea-plugin` before publication) with a code-search icon.
 
 ### Added
 

@@ -1,4 +1,4 @@
-# Contributing to dsh-idea-plugin
+# Contributing to dsh-idea-falsh
 
 Thanks for taking the time to contribute. This plugin is a DSH *bundle*: a host
 half that runs inside the DSH Host process and a browser half that renders in the
@@ -8,8 +8,8 @@ so what you edit is what runs.
 ## Getting set up
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
-cd dsh-idea-plugin
+git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
+cd dsh-idea-falsh
 npm install
 npm test
 ```

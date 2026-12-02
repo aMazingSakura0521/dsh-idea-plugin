@@ -1,8 +1,8 @@
 /**
- * dsh-idea-plugin browser half.
+ * dsh-idea-falsh browser half.
  *
  * Registers one right-sidebar tab type (`idea-search`) with a guide entry, and
- * the panel body that talks to the host half over `/dsh-idea-plugin/api`.
+ * the panel body that talks to the host half over `/dsh-idea-falsh/api`.
  *
  * Framework contract used here:
  * - A client bundle registers a lazy factory whose id equals the package name.
@@ -18,17 +18,17 @@
  * file region, and shows Git state. Nothing here writes to the workspace.
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-idea-plugin',
+  id: 'dsh-idea-falsh',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
-    const NS = 'dsh-idea-plugin'
+    const NS = 'dsh-idea-falsh'
     const KIND = 'idea-search'
     /** One tab per opened file: `multiple` pages need their own kind + id. */
     const FILE_KIND = 'idea-file'
-    const FILE_ID = 'dsh-idea-plugin-file'
-    const API = '/dsh-idea-plugin/api'
+    const FILE_ID = 'dsh-idea-falsh-file'
+    const API = '/dsh-idea-falsh/api'
     /** How long typing must pause before a query is sent. */
     const DEBOUNCE_MS = 220
     /** How often to re-ask while the host is still building the index. */
@@ -185,7 +185,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Prefix every console line so a DSH log can be filtered by plugin. */
-    const LOG = '[dsh-idea-plugin]'
+    const LOG = '[dsh-idea-falsh]'
 
     /**
      * Report a failed registration or render. The panel has no other error
@@ -2808,14 +2808,14 @@ window.__ModuleLoader__.load({
               pageSize: 'Page size',
               pageSizeOption: '{n} per page',
             },
-          }), 'dsh-idea-plugin: locale')
+          }), 'dsh-idea-falsh: locale')
         } catch (cause) {
           report('locale', cause)
         }
 
         try {
           ctx.effect(() => ctx.sidebarRightTabs.register({
-            id: 'dsh-idea-plugin',
+            id: 'dsh-idea-falsh',
             kind: KIND,
             priority: 'extension',
             title: () => translate('tab'),
@@ -2827,7 +2827,7 @@ window.__ModuleLoader__.load({
                 description: () => translate('guide'),
               },
             ],
-          }), 'dsh-idea-plugin: tab type')
+          }), 'dsh-idea-falsh: tab type')
         } catch (cause) {
           report('tabType', cause)
         }
@@ -2835,9 +2835,9 @@ window.__ModuleLoader__.load({
         try {
           ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
             name: 'sidebar.right.pane.tab',
-            key: 'dsh-idea-plugin',
+            key: 'dsh-idea-falsh',
             locale: NS,
-          }, IdeaPanel)), 'dsh-idea-plugin: panel body')
+          }, IdeaPanel)), 'dsh-idea-falsh: panel body')
         } catch (cause) {
           report('body', cause)
         }
@@ -2845,7 +2845,7 @@ window.__ModuleLoader__.load({
         // One tab per opened file: `multiple` gives every open a fresh address,
         // and the title seat below replaces the static title with the file name.
         try {
-          ctx.effect(() => ctx.sidebarRightTabs.register(fileDefinition(translate)), 'dsh-idea-plugin: file type')
+          ctx.effect(() => ctx.sidebarRightTabs.register(fileDefinition(translate)), 'dsh-idea-falsh: file type')
         } catch (cause) {
           report('fileType', cause)
         }
@@ -2855,7 +2855,7 @@ window.__ModuleLoader__.load({
             name: 'sidebar.right.pane.tab',
             key: FILE_ID,
             locale: NS,
-          }, FileView)), 'dsh-idea-plugin: file body')
+          }, FileView)), 'dsh-idea-falsh: file body')
         } catch (cause) {
           report('fileBody', cause)
         }
@@ -2864,7 +2864,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
             name: 'sidebar.right.pane.tab.title',
             key: FILE_ID,
-          }, FileTitle)), 'dsh-idea-plugin: file title')
+          }, FileTitle)), 'dsh-idea-falsh: file title')
         } catch (cause) {
           report('fileTitle', cause)
         }
@@ -2876,7 +2876,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           try {
             const registration = ctx.shortcuts.register({
-              id: 'dsh-idea-plugin.search',
+              id: 'dsh-idea-falsh.search',
               label: () => translate('commandSearch'),
               aliases: ['class search', 'find class', 'idea search'],
               defaults: {
@@ -2905,7 +2905,7 @@ window.__ModuleLoader__.load({
             ctx.logger?.warn?.(`[${NS}] Ctrl+Shift+N is unavailable: ${String(cause?.message ?? cause)}`)
             return undefined
           }
-        }, 'dsh-idea-plugin: Ctrl+Shift+N')
+        }, 'dsh-idea-falsh: Ctrl+Shift+N')
 
       },
     }
