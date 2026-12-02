@@ -1,0 +1,357 @@
+# dsh-idea-plugin
+
+**IDEA-style class and file search, plus a read-only Git explorer, in the
+[DeepSeek Harness](https://github.com/deepseek-ai) right sidebar.**
+
+IntelliJ IDEA maps "find any class by name" to `Ctrl+N`. In DeepSeek Harness that
+keystroke is already the desktop's *new session*, so this plugin puts the same
+gesture on **`Ctrl+Shift+N`** (`Cmd+Shift+N` on macOS): a right-side panel that
+indexes your Java sources in the background, searches them the way IDEA's *symbol
+chooser* does, and shows a file's diff without leaving the conversation.
+
+- **Project-wide class search** — type a class name, a package fragment, a path
+  fragment, or a camel-hump abbreviation (`BEB`, `dewu/order`,
+  `DeWu-BusinessGetOrder`, `polyapibase.BaseEtsyBusiness`). Results are ranked,
+  paged, and filterable by declaration type (class / interface / enum /
+  annotation).
+- **Preview before you commit** — one click shows the declaration in a pane next
+  to the list; double-click, `Enter`, or the context menu opens the whole file in
+  its own tab, scrolled to the declaration line.
+- **File search too** — the same paging and preview for *every* file in the
+  project, not just Java.
+- **Read-only Git** — branch, ahead/behind, staged and unstaged changes, and a
+  coloured diff. Group changes by list, directory (IDEA-style path folding), or
+  Maven/Gradle module; expand or collapse everything; open any changed file,
+  including untracked ones, in a source tab.
+- **`Ctrl+F` inside a source tab** — IDE find bar with every match highlighted,
+  a current-match marker, and `Enter` / `Shift+Enter` to walk them.
+
+The Git half never writes: no stage, no commit, no checkout, no `git` command
+that mutates a repository.
+
+## How it is put together
+
+Two halves, one process boundary. The browser half renders and never touches the
+filesystem; the host half owns every read. They talk over one authenticated
+`POST` prefix on the Host's own web server, on the same origin as the page, so the
+session cookie travels with `fetch` and nothing has to be kept in the client.
+
+```mermaid
+flowchart LR
+  subgraph Browser["Browser half: client.js, no build step"]
+    Panel["Panel: Files / Search / Git<br/>list + preview + paging"]
+    FileTab["idea-file tab<br/>source viewer + Ctrl+F"]
+  end
+
+  subgraph Host["Host half: lib/, runs inside DSH"]
+    API["POST /dsh-idea-plugin/api/*<br/>fence -> route -> JSON"]
+    Idx["indexer.js<br/>parse, cache, watch, rank"]
+    Git["git.js<br/>execFile, read-only argv"]
+    Env["preflight.js<br/>what this install is missing"]
+  end
+
+  Cache[("index cache<br/>%LOCALAPPDATA%/dsh-idea-plugin/index")]
+  Src[(".java and any other file<br/>under the panel root")]
+  GitBin["git on PATH"]
+
+  Panel -- "fetch, same origin" --> API
+  FileTab -- "fetch, same origin" --> API
+  API --> Idx
+  API --> Git
+  API --> Env
+  Idx <--> Cache
+  Idx -- "read + fs.watch" --> Src
+  Git -- "rev-parse, status, log, diff" --> GitBin
+```
+
+### One search, end to end
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as You
+  participant P as Panel (browser)
+  participant H as Host API
+  participant I as Indexer
+  participant D as Cache
+
+  U->>P: type "DeWu-BusinessGetOrder"
+  P->>H: POST /index/search {query, offset, limit, kinds}
+  H->>I: search(root, query, paging)
+  I->>D: load snapshot (once per root)
+  alt snapshot matches the tree
+    I-->>H: ranked slice + total
+  else files changed since the snapshot
+    I-->>H: previous snapshot, rebuilding: true
+    I->>I: rebuild in the background
+    I->>D: persist when done
+  end
+  H-->>P: {results, total, state}
+  P->>P: render list, preview the clicked declaration
+  U->>P: double click or Enter
+  P->>H: POST /index/file {file, line}
+  H-->>P: numbered lines (at most 1 MiB, 4000 lines)
+  P->>P: new idea-file tab, scrolled to the line, Ctrl+F ready
+```
+
+### Index lifecycle
+
+IDEA does not index on the first keystroke; it indexes on project open and keeps
+the index current. This plugin does the same:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Restoring: plugin enabled
+  Restoring --> Ready: cache loaded, tree unchanged (about 0.8 s)
+  Restoring --> Building: no cache, or files changed
+  Ready --> Building: fs.watch event or mtime drift
+  Building --> Ready: parsed, yielding every 20 files
+  Building --> Ready: query during build returns the old snapshot, rebuilding
+  Ready --> [*]: plugin disabled, watchers and pollers disposed
+```
+
+Each file is keyed by `mtime` plus size, so a build re-parses only what changed;
+a single edit is one file, not one project.
+
+## Requirements
+
+Nothing else has to be installed **for the plugin itself**: its only runtime
+dependency, [`java-parser`](https://github.com/jhipster/prettier-java), arrives
+with it, and class parsing needs no JDK.
+
+| | |
+|---|---|
+| DeepSeek Harness | desktop build with the right sidebar (`dsh-client-ui-sidebar-right`), 0.2.x |
+| Node.js | 22 or newer (the Host's own runtime is used) |
+| Git | on `PATH`, only needed for the Git view |
+| Java | **not** required; Java parsing is bundled |
+
+### Environment check
+
+The panel asks the host what the install is missing as soon as it opens
+(`POST /api/env/check`), and shows a dismissible banner only when something is
+actually wrong:
+
+- the parser is missing, so class search falls back to a regex scan;
+- `git` is not on `PATH`, so the Git view is disabled (search is unaffected);
+- the cache directory is not writable, so the index rebuilds on every start;
+- a Host service (`fs`, `webServer`, `connection`) is absent.
+
+Each row names the exact command to run, for example
+`winget install --id Git.Git -e --source winget`. The same report goes to the DSH
+log when the plugin is enabled, so a broken environment is visible before the
+panel is ever opened.
+
+**Nothing is installed automatically.** Installing a system package from a source
+browser would mean a network round trip, usually elevation, and running an
+installer you did not ask for, so the plugin detects and explains instead. The one
+thing it can repair for free, a missing cache directory, it creates itself.
+
+## Install
+
+The plugin is a Cordis *bundle*: a host half (`lib/index.js`) plus a browser half
+(`client.js`). There are three ways in, from most to least convenient.
+
+### 1. DSH plugin manager (recommended)
+
+1. Open **Settings -> Plugins** in DSH.
+2. Choose **install a third-party plugin -> from a local directory**.
+3. Point it at your clone of this repository, e.g. `~/projects/dsh-idea-plugin`.
+4. Enable it, then reload the page (**menu -> Reload page**; the desktop window
+   does not respond to `F5`).
+
+### 2. Link it into a profile by hand
+
+```bash
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+cd ~/.dsh/profiles/desktop            # your profile directory
+pnpm add link:$HOME/projects/dsh-idea-plugin
+```
+
+Then add `"dsh-idea-plugin"` to the `dsh.profile.bundles` array in that profile's
+`package.json` (anywhere in the array) and restart DSH.
+
+### 3. From a packed tarball
+
+```bash
+cd dsh-idea-plugin && npm pack        # produces dsh-idea-plugin-1.0.0.tgz
+```
+
+Install that tarball through the plugin manager's "from a file" option, or with
+`pnpm add file:./dsh-idea-plugin-1.0.0.tgz` plus the same `dsh.profile.bundles`
+entry as above.
+
+## Usage
+
+Open the panel with **`Ctrl+Shift+N`**, the **expand button in the conversation
+title bar**, or the panel's **`+` -> "Search Java classes by name"** card.
+
+> `Ctrl+Shift+N` rather than IDEA's `Ctrl+N`: `Ctrl+N` is DSH's *new session*. In a
+> browser tab, `Ctrl+Shift+N` is a private window, so use the title-bar button or
+> the guide card there.
+
+### Class search
+
+Type into the box. Matching is project-wide and ignores separators:
+
+| You type | It finds |
+|---|---|
+| `BaseEtsyBusiness` | the class with that name (exact match ranks first) |
+| `dewu/order` | every declaration under a `dewu/order` package path |
+| `DeWu-BusinessGetOrder` | `BusinessGetOrder` under `.../dewu/...` |
+| `BEB` | camel-hump initials |
+| `polyapibase.BaseEtsyBusiness` | fully qualified input |
+
+`Up` / `Down` move the selection, **single click previews** the declaration on the
+right, **double click / `Enter` / right-click -> Open in tab** opens the file. The
+chips filter by declaration type; the footer picks 50 / 100 / 200 / 500 results
+per page and pages through the rest. When the current type has no match but other
+types do, the panel says how many and offers to widen the filter.
+
+### Files
+
+The **Files** view searches every file in the project by name or path, with the
+same preview, tab opening, and paging.
+
+### Source tabs
+
+Each opened file gets its own tab (title `File.java:42`). Inside it: `Ctrl+F`
+opens the find bar, `Enter` / `Shift+Enter` step through matches, `Esc` closes it.
+Right-click the header for *copy class name*, *copy FQN*, or *copy path*;
+right-click a line to copy that line.
+
+### Git
+
+The **Git** view reads the repository containing the panel's root (the session's
+working directory by default):
+
+- branch, upstream, and ahead/behind;
+- staged and unstaged changes, each with a file-type tile and a status letter;
+- click a change for its diff; additions and deletions are drawn in the DSH
+  warning colour and bold so they read on a dark theme;
+- **Group by -> List / Directory / Module**, plus **Expand all** / **Collapse
+  all**. *Directory* folds `src/main/java/com/example/...` into one row per
+  chain; *Module* splits by Maven/Gradle module first, then folds directories;
+- any changed file, tracked or untracked, opens in a source tab.
+
+## How the index works
+
+The index follows IDEA's model rather than a per-query grep:
+
+1. **On enable, in the background** — the panel starts indexing without any
+   confirmation prompt, so the first search is usually already warm. Roots that
+   were indexed before are restored from disk (`warm()`), up to three of them.
+2. **Per-file incremental** — a file's entries are reused while its `mtime` and
+   size are unchanged; changed files are re-parsed one at a time.
+3. **Persisted** — `<cache>/<sha1(root)>.json` keeps the declarations, and
+   `roots.json` remembers which roots to warm.
+4. **Live updates** — `fs.watch(root, { recursive: true })` re-parses the one file
+   that changed (debounced 400 ms). Where a platform refuses recursive watching,
+   it degrades to a 30 s poll instead of failing.
+5. **Yielding** — the build steps aside every 20 files so the Host stays
+   responsive, and a query during a rebuild returns the previous snapshot with
+   `rebuilding: true` rather than blocking.
+
+Measured on a 5,981-file / 6,347-declaration Maven module: cold build about 106 s,
+second start about 0.8 s, single-file re-parse in milliseconds. A 38,588-file
+project indexes in about 135 s. The file-name index is cached separately
+(`<sha1(root)>.files.json`, refreshed in the background) so typing in the Files
+view does not re-walk a large tree.
+
+## Security and privacy
+
+- **Authenticated** — every request goes through the Host's own fence,
+  `connection.requestRejection`. Without that service the route **fails closed**
+  (403); an unauthenticated browser session gets 401. There is no hand-rolled
+  header check to forge.
+- **No network** — the plugin makes no network requests at all. Everything is
+  local.
+- **No writes to your repositories** — `git` is invoked as
+  `execFile('git', argv)` with a fixed argv array (no shell),
+  `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, and only the read-only
+  subcommands `rev-parse`, `status`, `log`, and `diff`.
+- **Fenced file reads** — every file the panel shows must be *relative to the
+  workspace root* and must still resolve inside it (`..` and absolute paths are
+  refused), must be a text extension (a `.jar` or `.png` is refused with 415
+  before any bytes are read), and is capped at 1 MiB / 4000 lines.
+- **Trust model** — the panel can read any directory you type into its root box,
+  so it is as powerful as the account DSH runs as. That is deliberate: pointing it
+  at a large source tree is the whole point. It cannot write.
+- **What it stores** — the index caches above
+  (`%LOCALAPPDATA%\dsh-idea-plugin\index` on Windows, `$XDG_CACHE_HOME` or
+  `~/.cache` elsewhere) and nothing else.
+
+## Limitations
+
+- **Java declarations only** for class search (`.java`). File search covers every
+  file; TypeScript / Python / C# declaration indexing is future work.
+- Files above 1 MiB or 4,000 lines are truncated in the viewer.
+- The directory walk stops at 400,000 files and the panel says so.
+- Indexing uses `fs.watch`, which is recursive on Windows and macOS; on Linux
+  Node cannot watch recursively, so it falls back to polling.
+- One workspace is warmed per Host start (the most recent session), not every
+  workspace you have ever opened.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Panel is blank after an update | Reload the page: **menu -> Reload page**. The desktop window ignores `F5`. Disabling and re-enabling the plugin reloads the host half; the browser half needs the page reload. |
+| `Ctrl+Shift+N` opens a private window | You are in a browser tab; use the title-bar expand button or the `+` guide card. |
+| "Not a Git repository" | Point the root box at a directory inside a repository. |
+| Search is slow the first time | The first index build parses every file (about 1.4 MB/s). Later starts load the cache in under a second. |
+| A class you expect is missing | Check the panel's root: it indexes one project at a time. Point it at the module that contains the class. |
+| An environment warning appears | The banner names the check and the command that fixes it; see [Environment check](#environment-check). |
+| Want a clean slate | Stop DSH, delete `%LOCALAPPDATA%\dsh-idea-plugin\index` (or the equivalent cache path), restart. |
+
+## Uninstall
+
+Settings -> Plugins -> `dsh-idea-plugin` -> **Stop and remove**, then reload the
+page. By hand: `pnpm remove dsh-idea-plugin` in the profile, delete the
+`"dsh-idea-plugin"` entry from `dsh.profile.bundles`, and restart. The index cache
+directory can be deleted afterwards.
+
+## Development
+
+```bash
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+cd dsh-idea-plugin
+npm install            # java-parser only
+npm test               # three offline suites: host, browser half, shortcuts
+npm run lint           # node --check on every entry point
+npm run check:docs     # render the README diagrams (needs network)
+```
+
+The suites need no running DSH: they drive the real modules with fake `req`/`res`
+objects (host half) and a minimal React stand-in (browser half).
+
+- `scripts/verify.mjs` — request fence, routing, `/scan`, the Git trio, the
+  indexer (matching, paging, kinds, lifecycle, file search), the file reader, and
+  the environment check;
+- `scripts/verify-client.mjs` — the registration contract (`inject` names, tab
+  types, keyed slots, locale), rendering of each view, and the interactions
+  (search, preview, open tab, paging, Git grouping, `Ctrl+F`, the environment
+  banner);
+- `scripts/verify-shortcut.mjs` — replays DSH's own binding rules so the
+  `Ctrl+Shift+N` default cannot collide with a built-in command.
+
+Layout:
+
+```
+lib/index.js      Cordis entry: routes, warm-up, lifetime, environment check
+lib/api.js        POST endpoints, fences, file reader
+lib/git.js        read-only git via execFile
+lib/indexer.js    Java parsing, persistence, watching, matching, file search
+lib/preflight.js  environment checks (structured; the panel localises the wording)
+client.js         browser half: tab types, panel, views, find bar
+cordis.patch.yml  bundle patch that inserts this plugin
+```
+
+Why the index and the matcher look the way they do, including the measured
+throughput of every parser option and the signals `scoreMatch` ranks on, is in
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## License
+
+[MIT](LICENSE). Bundled third-party software is listed in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

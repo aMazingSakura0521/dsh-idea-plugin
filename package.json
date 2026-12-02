@@ -1,0 +1,71 @@
+{
+  "name": "dsh-idea-plugin",
+  "version": "1.0.0",
+  "description": "IDEA-style class and file search (Ctrl+Shift+N) plus a read-only Git explorer in the DSH right sidebar",
+  "license": "MIT",
+  "author": "dsh-idea-plugin contributors",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "java",
+    "idea",
+    "git",
+    "code-search"
+  ],
+  "homepage": "https://github.com/aMazingSakura0521/dsh-idea-plugin#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aMazingSakura0521/dsh-idea-plugin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/aMazingSakura0521/dsh-idea-plugin/issues"
+  },
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "docs",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.0"
+  },
+  "scripts": {
+    "test": "node scripts/verify.mjs && node scripts/verify-client.mjs && node scripts/verify-shortcut.mjs",
+    "lint": "node --check client.js && node --check lib/index.js && node --check lib/api.js && node --check lib/git.js && node --check lib/indexer.js && node --check lib/preflight.js",
+    "check:docs": "node scripts/check-mermaid.mjs README.md && node scripts/check-mermaid.mjs README.zh.md"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  },
+  "dependencies": {
+    "java-parser": "3.0.1"
+  }
+}

@@ -1,0 +1,40 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Lint (syntax check every entry point)
+        run: npm run lint
+
+      - name: Test (host half, browser half, shortcut defaults)
+        run: npm test
+
+      - name: Check the bundle manifest
+        run: |
+          node -e "const p=require('./package.json');const fs=require('fs');const need=[p.main,p.exports['./client'],p.exports['./icon'],p.dsh.bundle.patch];for(const f of need){if(!fs.existsSync(f)){console.error('missing',f);process.exit(1)}}console.log('manifest ok')"

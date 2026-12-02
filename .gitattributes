@@ -1,0 +1,9 @@
+# Normalise line endings so the same bytes are checked out on every platform.
+* text=auto eol=lf
+
+# Raster assets stay byte-for-byte.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary

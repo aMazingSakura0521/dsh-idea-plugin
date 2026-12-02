@@ -1,0 +1,263 @@
+# dsh-idea-plugin
+
+**IDEA 式的类检索、文件检索和只读 Git 浏览器，做成 DSH 右侧栏面板，和 `dsh-ide` 并排。**
+
+IntelliJ IDEA 里「按类名找类」是 `Ctrl+N`；在 DeepSeek Harness 里 `Ctrl+N` 已被桌面端的「新建会话」占用，所以本插件把同一个手势放在 **`Ctrl+Shift+N`**（macOS 上是 `Cmd+Shift+N`）：一个右侧面板在后台索引 Java 源码，按 IDEA *symbol chooser* 的方式检索，并就地查看差异。
+
+- **全项目类检索** — 类名、包片段、路径片段、驼峰缩写都能用（`BEB`、`dewu/order`、`DeWu-BusinessGetOrder`、`polyapibase.BaseEtsyBusiness`）；结果排序、分页，并可按声明类型（class / interface / enum / annotation）过滤。
+- **先预览再打开** — 单击在列表右侧看声明上下文；双击 / 回车 / 右键「在标签页中打开」才新开 tab 并滚动到声明行。
+- **文件也能搜** — 同样的分页与预览，覆盖**所有**文件，不只 Java。
+- **只读 Git** — 分支、上游、领先/落后、暂存与未暂存变更、彩色差异；可按「列表 / 目录 / 模块」分组，支持全部展开与全部折叠；任何改动（含未跟踪文件）都能直接开源码 tab。
+- **源码 tab 内 `Ctrl+F`** — IDE 风格查找条，全部匹配高亮、当前匹配加深、`Enter` / `Shift+Enter` 逐个跳转。
+
+Git 部分**不写**仓库：没有 stage、commit、checkout，也不会执行任何会改仓库的 git 命令。
+
+## 整体实现
+
+两半，一条进程边界。浏览器半只负责渲染，从不碰文件系统；宿主半拥有全部读取。两者只通过 Host 自己 web 服务上的一个**带鉴权的 POST 前缀**通信——与页面同源，所以会话 cookie 自动随 `fetch` 带走，客户端不需要额外存凭据。
+
+```mermaid
+flowchart LR
+  subgraph Browser["浏览器半 — client.js（无构建步骤）"]
+    Panel["面板：文件 / 类检索 / Git<br/>结果列表 + 预览 + 分页"]
+    FileTab["idea-file 标签页<br/>只读源码 + Ctrl+F"]
+  end
+
+  subgraph Host["宿主半 — lib/（Node，跑在 DSH 里）"]
+    API["POST /dsh-idea-plugin/api/*<br/>围栏 → 路由 → JSON"]
+    Idx["indexer.js<br/>解析 · 缓存 · 监听 · 排序"]
+    Git["git.js<br/>execFile，只读 argv"]
+    Env["preflight.js<br/>环境预检"]
+  end
+
+  Cache[("索引缓存<br/>%LOCALAPPDATA%/dsh-idea-plugin/index")]
+  Src[("根目录下的 .java / 任意文件")]
+  GitBin["git（PATH）"]
+
+  Panel -- "fetch，同源" --> API
+  FileTab -- "fetch，同源" --> API
+  API --> Idx
+  API --> Git
+  API --> Env
+  Idx <--> Cache
+  Idx -- "读取 + fs.watch" --> Src
+  Git -- "rev-parse · status · log · diff" --> GitBin
+```
+
+### 一次检索的完整链路
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as 你
+  participant P as 面板（浏览器）
+  participant H as 宿主 API
+  participant I as 索引器
+  participant D as 缓存
+
+  U->>P: 输入 "DeWu-BusinessGetOrder"
+  P->>H: POST /index/search {query, offset, limit, kinds}
+  H->>I: search(root, query, 分页)
+  I->>D: 载入快照（每个根目录一次）
+  alt 快照与磁盘一致
+    I-->>H: 排序后的分页 + 总数
+  else 文件有变化
+    I-->>H: 旧快照 + rebuilding: true
+    I->>I: 后台重建
+    I->>D: 建完落盘
+  end
+  H-->>P: {results, total, state}
+  P->>P: 渲染列表；单击右侧预览声明
+  U->>P: 双击 / 回车
+  P->>H: POST /index/file {file, line}
+  H-->>P: 带行号的源码（≤ 1 MiB、≤ 4000 行）
+  P->>P: 新开 idea-file tab，滚到该行，Ctrl+F 就绪
+```
+
+### 索引生命周期
+
+IDEA 不是等你敲第一个字才索引，而是打开工程就索引、之后保持最新。本插件同理：
+
+```mermaid
+stateDiagram-v2
+  [*] --> Restoring: 启用插件
+  Restoring --> Ready: 缓存载入且目录未变（≈0.8 s）
+  Restoring --> Building: 无缓存 / 文件有变
+  Ready --> Building: fs.watch 事件或 mtime 变化
+  Building --> Ready: 解析完成（每 20 个文件让出一次）
+  Building --> Ready: 重建期间查询 → 返回旧快照并标 rebuilding
+  Ready --> [*]: 停用插件 → 释放 watcher 与轮询
+```
+
+每个文件以 `mtime` + 大小作键，所以一次构建只重解析变化的文件；改一个文件就是一个文件，不是整个工程。
+
+## 环境要求
+
+插件本身**不需要额外安装任何东西**：唯一的运行时依赖 [`java-parser`](https://github.com/jhipster/prettier-java) 随插件一起装好，解析 Java **不需要 JDK**。
+
+| | |
+|---|---|
+| DSH | 带右侧栏（`dsh-client-ui-sidebar-right`）的桌面版，0.2.x |
+| Node.js | 22 及以上（用 Host 自带运行时） |
+| Git | 在 `PATH` 里 —— 只有 Git 视图需要 |
+| Java | **不需要**，解析器随插件分发 |
+
+### 环境预检
+
+面板一打开就会问宿主「这套安装缺什么」（`POST /api/env/check`），只有真出问题时才显示一条可关闭的提示条：
+
+- 解析器缺失 → 类检索退化为正则模式（只识别顶层类型）；
+- `git` 不在 `PATH` → Git 视图不可用（类检索与文件搜索不受影响）；
+- 缓存目录不可写 → 每次启动都要重建索引；
+- 宿主服务缺失（`fs` / `webServer` / `connection`）→ 直接指出缺哪一个。
+
+每条都给出可直接执行的修复命令，例如 `winget install --id Git.Git -e --source winget`。同一份结果在启用插件时也会写进 DSH 日志，所以还没打开面板就能看出环境问题。
+
+**不做自动安装。** 一个源码浏览器去装系统级软件，意味着联网、通常还要提权、并且会运行你并没有要求的安装器，所以这里选择「检测 + 告诉你确切命令」。唯一能零副作用修好的东西——缺失的缓存目录——由插件自己创建。
+
+## 安装
+
+插件是一个 Cordis bundle：宿主半 `lib/index.js` + 浏览器半 `client.js`。三种安装方式，从省事到可控：
+
+### 1. DSH 插件管理器（推荐）
+
+1. 打开 DSH 的 **设置 → 插件**；
+2. 选择 **安装第三方插件 → 从本地目录**；
+3. 指向本仓库的克隆目录，例如 `~/projects/dsh-idea-plugin`；
+4. 启用后刷新页面（**菜单 → 刷新页面**；桌面窗口不响应 `F5`）。
+
+### 2. 手动 link 进 profile
+
+```bash
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+cd ~/.dsh/profiles/desktop            # 你的 profile 目录
+pnpm add link:$HOME/projects/dsh-idea-plugin
+```
+
+再把 `"dsh-idea-plugin"` 加进该 profile `package.json` 的 `dsh.profile.bundles` 数组（放在任意位置），然后重启 DSH。
+
+### 3. 从打包的 tarball 安装
+
+```bash
+cd dsh-idea-plugin && npm pack        # 生成 dsh-idea-plugin-1.0.0.tgz
+```
+
+用插件管理器的「从文件安装」选中它，或 `pnpm add file:./dsh-idea-plugin-1.0.0.tgz` 并同样补 `dsh.profile.bundles`。
+
+> 依赖随插件一起走：唯一运行时依赖是 [`java-parser`](https://github.com/jhipster/prettier-java)（Apache-2.0，约 257 KB，纯 JavaScript）。没有原生模块、没有外部二进制、不需要 JDK。
+
+## 使用
+
+用 **`Ctrl+Shift+N`**、会话标题栏的**展开按钮**，或面板的 **`+` → 「按名称检索 Java 类」** 卡片打开面板。
+
+> 不用 IDEA 的 `Ctrl+N` 是因为它被 DSH 的「新建会话」占用；浏览器标签页里 `Ctrl+Shift+N` 是隐私窗口，所以在浏览器里请用标题栏按钮或 guide 卡片。
+
+### 类检索
+
+匹配是全项目的，并且忽略分隔符：
+
+| 输入 | 命中 |
+|---|---|
+| `BaseEtsyBusiness` | 同名类（精确匹配排最前） |
+| `dewu/order` | `dewu/order` 包路径下的所有声明 |
+| `DeWu-BusinessGetOrder` | `.../dewu/...` 下的 `BusinessGetOrder` |
+| `BEB` | 驼峰首字母缩写 |
+| `polyapibase.BaseEtsyBusiness` | 全限定名 |
+
+`↑` / `↓` 移动选中，**单击在右侧预览**，**双击 / `Enter` / 右键「在标签页中打开」** 打开文件。顶部胶囊按声明类型过滤；底部分页可选 50 / 100 / 200 / 500 条并翻页。当前类型没有结果但其它类型有时，会提示「其它类型有 N 条」。
+
+### 文件
+
+**文件**视图按文件名或路径搜索项目里的所有文件，预览、开 tab、分页与类检索一致。
+
+### 源码标签页
+
+每个打开的文件一个 tab（标题 `File.java:42`）。`Ctrl+F` 打开查找条，`Enter` / `Shift+Enter` 在匹配间跳转，`Esc` 关闭。右键头部可复制类名 / 全限定名 / 路径；右键代码行可复制该行。
+
+### Git
+
+**Git** 视图读取面板根目录所在的仓库（默认是会话工作目录）：
+
+- 分支、上游、领先 / 落后；
+- 已暂存 / 未暂存变更，带文件类型色块与状态字母；
+- 点一条看差异 —— 增删行用 DSH 警告色加粗，深色主题下也清晰；
+- **分组依据 → 列表 / 目录 / 模块**，以及**展开全部 / 折叠全部**。`目录` 把 `src/main/java/com/example/...` 折叠成一行；`模块` 先按 Maven/Gradle 模块分块再折目录；
+- 任何改动文件（含未跟踪）都能在源码 tab 打开。
+
+## 索引模型
+
+索引按 IDEA 的模型落地，而不是每次查询现 grep：
+
+1. **启用即后台建索引** —— 无需确认，第一次搜索通常已是暖的；之前索引过的根目录从磁盘恢复（最多三个）。
+2. **按文件增量** —— `mtime` 与大小都没变的文件直接复用条目，变化的文件逐个重解析。
+3. **持久化** —— `<cache>/<sha1(root)>.json` 存声明，`roots.json` 记住要预热的根目录。
+4. **实时更新** —— `fs.watch(root, { recursive: true })` 只重解析变化的那一个文件（400 ms 去抖）；平台不支持递归 watch 时退化为 30 s 轮询。
+5. **让出事件循环** —— 每 20 个文件让出一次，重建期间查询返回上一份快照并带 `rebuilding: true`，不阻塞。
+
+实测（5,981 文件 / 6,347 条声明的 Maven 模块）：冷建约 106 s，二次启动约 0.8 s，单文件重解析毫秒级；38,588 文件的项目约 135 s。文件名索引单独缓存（`<sha1(root)>.files.json`，后台刷新），所以在文件视图里打字不会反复遍历大目录。
+
+## 安全与隐私
+
+- **需要认证** —— 每个请求都走 Host 自己的围栏 `connection.requestRejection`；缺少该服务时**fail closed**（403），未登录会话返回 401，没有可伪造的手写 header 检查。
+- **不联网** —— 插件不发起任何网络请求，全部本地。
+- **不写你的仓库** —— `git` 以 `execFile('git', argv)` 调用（无 shell），`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`，只用 `rev-parse` / `status` / `log` / `diff` 这些只读子命令。
+- **文件读取有围栏** —— 必须是**相对工作区根目录**的路径，规范化后仍需在根目录内（拒绝 `..` 与绝对路径），必须是文本扩展名（`.jar` / `.png` 等在读字节前就以 415 拒绝），且上限 1 MiB / 4000 行。
+- **信任模型** —— 面板可以读你在根目录框里填的任何目录，所以它的权限和 DSH 进程的账号一样大。这是刻意的：指到一个大源码树正是它的用途；但它不能写。
+- **持久化内容** —— 只有上面的索引缓存（Windows 在 `%LOCALAPPDATA%\dsh-idea-plugin\index`，其它平台在 `$XDG_CACHE_HOME` 或 `~/.cache`）。
+
+## 限制
+
+- 类检索目前只索引 **Java** 声明（`.java`）；文件检索覆盖所有文件。TypeScript / Python / C# 的声明索引属于后续工作。
+- 超过 1 MiB 或 4000 行的文件在查看器里会被截断。
+- 目录遍历在 40 万个文件处停止，面板会给出提示。
+- 索引依赖 `fs.watch`：Windows 与 macOS 支持递归，Linux 上 Node 不支持，会退化为轮询。
+- 每次 Host 启动只预热一个工作区（最近的会话），不会遍历你打开过的所有工作区。
+
+## 常见问题
+
+| 现象 | 处理 |
+|---|---|
+| 更新后面板空白 | **菜单 → 刷新页面**。桌面窗口的 `F5` 无效。停用再启用插件只重载宿主半，浏览器半需要刷新页面。 |
+| `Ctrl+Shift+N` 打开隐私窗口 | 你在浏览器标签页里；请用标题栏展开按钮或 `+` 里的 guide 卡片。 |
+| 显示「不是 Git 仓库」 | 把根目录指到仓库内的目录。 |
+| 第一次搜索很慢 | 首次索引要解析所有文件（约 1.4 MB/s），之后启动读缓存不到 1 秒。 |
+| 找不到预期的类 | 检查面板根目录：它一次只索引一个工程，指到包含该类的模块。 |
+| 想彻底重来 | 停掉 DSH，删除 `%LOCALAPPDATA%\dsh-idea-plugin\index`（或对应缓存路径），重启。 |
+
+## 卸载
+
+设置 → 插件 → `dsh-idea-plugin` → **停止并移除**，然后刷新页面。手工方式：在 profile 里 `pnpm remove dsh-idea-plugin`，删掉 `dsh.profile.bundles` 里的那一行，重启。之后可以删除索引缓存目录。
+
+## 开发
+
+```bash
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+cd dsh-idea-plugin
+npm install            # 只有 java-parser
+npm test               # 三套离线自测：宿主半、浏览器半、快捷键
+npm run lint           # 对每个入口跑 node --check
+```
+
+自测不需要运行中的 DSH：宿主半用假的 `req`/`res` 直接驱动，浏览器半用一个极简 React 替身渲染。
+
+- `scripts/verify.mjs` —— 请求围栏、路由、`/scan`、Git 三件套、索引器（匹配、分页、类型、生命周期、文件检索）、文件读取与环境预检；
+- `scripts/verify-client.mjs` —— 注册契约（`inject` 名、tab 类型、keyed slot、locale）、各视图渲染与交互（检索、预览、开 tab、分页、Git 分组、`Ctrl+F`、环境提示条）；
+- `scripts/verify-shortcut.mjs` —— 复刻 DSH 的绑定规则，保证 `Ctrl+Shift+N` 不会与内置命令冲突。
+
+目录结构：
+
+```
+lib/index.js      Cordis 入口：路由 + 预热 + 生命周期 + 环境预检
+lib/api.js        POST 端点、围栏、文件读取
+lib/git.js        通过 execFile 的只读 git
+lib/indexer.js    Java 解析、持久化、watch、匹配、文件检索
+lib/preflight.js  环境检查（返回结构化结果，文案由面板本地化）
+client.js         浏览器半：tab 类型、面板、视图、查找条
+cordis.patch.yml  插入本插件的 bundle patch
+```
+
+索引与匹配器为什么长这样（每种解析器方案的实测吞吐、`scoreMatch` 的排序信号）见 [docs/DESIGN.md](docs/DESIGN.md)。
+
+## 许可
+
+[MIT](LICENSE)。随包分发的第三方软件见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

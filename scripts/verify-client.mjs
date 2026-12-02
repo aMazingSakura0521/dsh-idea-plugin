@@ -1,0 +1,635 @@
+/**
+ * Self-check for the browser half.
+ *
+ * Loads `client.js` against a fake `window.__ModuleLoader__`, a small React
+ * stand-in that runs hooks, effects, state updates and async replies, and a
+ * recording service context. Registration mistakes, wrong service names and
+ * — the failure mode that matters most here — a component that throws only
+ * once real data arrives, fail here instead of showing a blank panel.
+ *
+ * Run with the desktop Node (Electron in Node mode):
+ *   ELECTRON_RUN_AS_NODE=1 "<DeepSeek Harness.exe>" scripts/verify-client.mjs
+ */
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const source = readFileSync(join(here, '..', 'client.js'), 'utf8')
+
+let loaded = null
+/** The component instance whose hooks the stand-in is currently serving. */
+let current = null
+
+const React = {
+  createElement(type, props, ...children) {
+    return { type, props: { ...(props ?? {}), children: children.length === 0 ? undefined : children } }
+  },
+  Fragment: 'Fragment',
+  useState(initial) {
+    const instance = current
+    const index = instance.cursor
+    instance.cursor += 1
+    if (instance.hooks[index] === undefined) {
+      instance.hooks[index] = { value: typeof initial === 'function' ? initial() : initial }
+    }
+    const slot = instance.hooks[index]
+    return [slot.value, (next) => {
+      const value = typeof next === 'function' ? next(slot.value) : next
+      if (!Object.is(value, slot.value)) {
+        slot.value = value
+        instance.dirty = true
+      }
+    }]
+  },
+  useEffect(effect, deps) {
+    const instance = current
+    const index = instance.cursor
+    instance.cursor += 1
+    if (instance.fx[index] === undefined) instance.fx[index] = { ran: false, deps: undefined }
+    const slot = instance.fx[index]
+    const changed = !slot.ran || !Array.isArray(deps)
+      || deps.length !== (slot.deps === undefined ? -1 : slot.deps.length)
+      || deps.some((value, position) => !Object.is(value, slot.deps[position]))
+    if (!changed) return undefined
+    slot.ran = true
+    slot.deps = deps
+    const cleanup = effect()
+    return typeof cleanup === 'function' ? cleanup : undefined
+  },
+  useMemo(factory) {
+    current.cursor += 1
+    return factory()
+  },
+  useCallback(fn) {
+    current.cursor += 1
+    return fn
+  },
+  useRef(initial) {
+    const instance = current
+    const index = instance.cursor
+    instance.cursor += 1
+    if (instance.hooks[index] === undefined) instance.hooks[index] = { current: initial ?? null }
+    return instance.hooks[index]
+  },
+}
+
+/** A tab record the assertion helpers can walk. */
+const tree = () => null
+
+globalThis.window = {
+  addEventListener() {},
+  removeEventListener() {},
+  __ModuleLoader__: {
+    load({ id, factory }) {
+      loaded = { id, exports: factory((name) => (name === 'react' ? React : undefined)) }
+    },
+  },
+}
+globalThis.document = {
+  addEventListener() {},
+  removeEventListener() {},
+  querySelector() { return null },
+  querySelectorAll() { return [] },
+  createElement() { return { style: {}, select() {}, remove() {}, appendChild() {}, focus() {} } },
+  body: { appendChild() {}, removeChild() {} },
+  execCommand() { return true },
+}
+try {
+  Object.defineProperty(globalThis.navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: async () => {} },
+  })
+} catch { /* Node exposes navigator as a getter; copy degrades to the textarea path */ }
+
+// Replies for the panel's own endpoints, so state updates land on real payloads.
+/** Replaced by the environment test to put an issue in front of the panel. */
+let envReply = {
+  ok: true,
+  checks: [{ id: 'node', status: 'ok', required: true, data: { version: 'v22.0.0', platform: 'win32/x64' } }],
+  node: 'v22.0.0',
+  platform: 'win32/x64',
+}
+
+const replies = {
+  '/health': { ok: true },
+  '/index/status': { state: 'ready', root: 'D:/repo', files: 2, indexed: 2, total: 2, failed: 0, progress: 100, truncated: false, ms: 3 },
+  '/index/start': { state: 'ready', root: 'D:/repo', files: 2, indexed: 2, total: 2, failed: 0, progress: 100, truncated: false, ms: 3 },
+  '/index/search': {
+    state: 'ready',
+    root: 'D:/repo',
+    query: 'Hello',
+    total: 2,
+    failed: 0,
+    truncated: false,
+    rebuilding: false,
+    results: [
+      { name: 'Hello', kind: 'class', fqcn: 'com.demo.Hello', nesting: [], package: 'com.demo', file: 'src/Hello.java', line: 7, modifiers: ['public'], score: 1000 },
+      { name: 'HelloService', kind: 'interface', fqcn: 'com.demo.HelloService', nesting: [], package: 'com.demo', file: 'src/HelloService.java', line: 3, modifiers: ['public'], score: 900 },
+    ],
+  },
+  '/index/file': {
+    file: 'src/Hello.java',
+    line: 7,
+    total: 3,
+    truncated: false,
+    bytes: 40,
+    lines: [
+      { number: 6, text: 'public class Hello {' },
+      { number: 7, text: '  void hi() {}' },
+      { number: 8, text: '  // Hello again' },
+      { number: 9, text: '}' },
+    ],
+  },
+  '/index/preview': {
+    file: 'src/Hello.java',
+    line: 7,
+    startLine: 5,
+    endLine: 9,
+    total: 9,
+    lines: [
+      { number: 5, text: '' },
+      { number: 6, text: 'public class Hello {' },
+      { number: 7, text: '  void hi() {}' },
+      { number: 8, text: '  // Hello again' },
+      { number: 9, text: '}' },
+    ],
+  },
+  '/index/files': {
+    state: 'ready',
+    root: 'D:/repo',
+    query: 'Hello',
+    total: 3,
+    offset: 0,
+    limit: 100,
+    truncated: false,
+    ms: 4,
+    results: [
+      { file: 'src/Hello.java', size: 40, mtimeMs: 1, score: 1000 },
+      { file: 'docs/HelloGuide.md', size: 12, mtimeMs: 1, score: 980 },
+      { file: 'src/service/hello/HelloPort.java', size: 9, mtimeMs: 1, score: 700 },
+    ],
+  },
+  '/git/status': {
+    isRepo: true,
+    root: 'D:/repo',
+    repo: 'D:/repo',
+    branch: 'main',
+    upstream: 'origin/main',
+    ahead: 2,
+    behind: 1,
+    changes: [
+      { path: 'src/Hello.java', change: 'M', staged: false, untracked: false },
+      { path: 'src/New.java', change: '?', staged: false, untracked: true },
+      { path: 'docs/README.md', change: 'M', staged: true, untracked: false },
+    ],
+  },
+  '/git/diff': { file: 'src/Hello.java', truncated: false, diff: '@@ -1 +1 @@\n-public class Hello {}\n+public class Hello {\n+}\n' },
+  '/git/log': { entries: [] },
+  '/git/modules': {
+    isRepo: true,
+    repo: 'D:/repo',
+    modules: [
+      { dir: '', name: 'repo' },
+      { dir: 'mod-a', name: 'mod-a' },
+    ],
+  },
+}
+globalThis.fetch = async (url, init) => {
+  const path = String(url).slice(String(url).indexOf('/dsh-idea-plugin/api') + '/dsh-idea-plugin/api'.length)
+  let body = null
+  try { body = init && init.body ? JSON.parse(init.body) : null } catch { body = null }
+  record.requests.push({ path, body })
+  const payload = (path === '/env/check' ? envReply : replies[path]) ?? { ok: true }
+  if (path === '/index/preview') record.previewReplies.push(payload)
+  return { ok: true, status: 200, json: async () => payload }
+}
+
+// `DSH_IDEA_PAYLOAD` swaps the Git replies for a snapshot dumped from a real
+// repository, so the panel can be rendered against production-shaped data.
+if (process.env.DSH_IDEA_PAYLOAD) {
+  const snapshot = JSON.parse(readFileSync(process.env.DSH_IDEA_PAYLOAD, 'utf8'))
+  if (snapshot.status) replies['/git/status'] = snapshot.status
+  if (snapshot.modules) replies['/git/modules'] = snapshot.modules
+}
+
+// Evaluate the browser bundle exactly as the page's loader would.
+new Function(source)()
+
+const failures = []
+function check(name, condition, detail) {
+  if (condition) console.log(`  ok   ${name}`)
+  else {
+    failures.push(name)
+    console.log(`  FAIL ${name}${detail === undefined ? '' : ` — ${String(detail)}`}`)
+  }
+}
+
+/** Mount a component, let its effects settle, then re-render while state changes. */
+async function mount(Component, props, passes = 10) {
+  const instance = { hooks: [], fx: [], cursor: 0, dirty: false }
+  const settle = async () => {
+    let rendered
+    for (let pass = 0; pass < passes; pass += 1) {
+      current = instance
+      instance.cursor = 0
+      instance.dirty = false
+      rendered = Component(props)
+      // Two macrotasks: enough for a fetch reply plus the state update it causes.
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      if (!instance.dirty) break
+    }
+    return rendered
+  }
+  try {
+    return { node: await settle(), settle, error: '' }
+  } catch (cause) {
+    return { node: null, settle, error: String(cause && cause.message ? cause.message : cause) }
+  }
+}
+
+/** Every rendered node, flattened (arrays included: children may be a list). */
+function nodes(node, out = []) {
+  if (Array.isArray(node)) {
+    for (const child of node) nodes(child, out)
+    return out
+  }
+  if (node === null || node === undefined || typeof node !== 'object') return out
+  out.push(node)
+  const children = node.props && node.props.children
+  const list = Array.isArray(children) ? children : children === undefined ? [] : [children]
+  for (const child of list) nodes(child, out)
+  return out
+}
+
+/** The first button whose label is `label`. */
+function button(node, label) {
+  return nodes(node).find((candidate) => candidate.type === 'button' && text(candidate).includes(label))
+}
+
+/** Text content of a rendered subtree. */
+function text(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string') return node
+  if (typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map((child) => text(child)).join('')
+  if (typeof node !== 'object') return ''
+  const children = node.props && node.props.children
+  const list = Array.isArray(children) ? children : children === undefined ? [] : [children]
+  return list.map((child) => text(child)).join(' ')
+}
+
+check('the bundle registers under the package name', loaded !== null && loaded.id === 'dsh-idea-plugin', loaded && loaded.id)
+const bundle = loaded ? loaded.exports : {}
+check('the bundle exposes inject and apply', Array.isArray(bundle.inject) && typeof bundle.apply === 'function')
+check(
+  'inject names the services the panel uses',
+  JSON.stringify(bundle.inject) === JSON.stringify(['slots', 'sidebarRightTabs', 'sidebarRight', 'shortcuts', 'locale']),
+  JSON.stringify(bundle.inject),
+)
+
+// A recording context: every registration is captured, effects run immediately.
+const record = { locale: null, tabs: [], bodies: [], titles: [], shortcuts: null, effects: [], opened: [], requests: [], previewReplies: [] }
+const locale = {
+  register(ns, dictionaries) { record.locale = { ns, dictionaries }; return () => {} },
+  bind() { return (key) => `t:${key}` },
+}
+const ctx = {
+  locale,
+  logger: { warn() {}, info() {} },
+  effect(register, label) { record.effects.push(label); return register() },
+  sidebarRightTabs: {
+    register(definition) { record.tabs.push(definition); return () => {} },
+  },
+  sidebarRight: {
+    openTab(kind, options) { record.opened.push({ kind, ...(options ?? {}) }) },
+  },
+  shortcuts: {
+    register(command) { record.shortcuts = command; return () => {} },
+  },
+  slots: {
+    inject(name, register) { return register() },
+    register(options, Component) {
+      const entry = { options, Component }
+      if (options.name === 'sidebar.right.pane.tab.title') record.titles.push(entry)
+      else record.bodies.push(entry)
+      return () => {}
+    },
+  },
+}
+
+bundle.apply(ctx)
+
+const searchTab = record.tabs.find((definition) => definition.kind === 'idea-search')
+const fileTab = record.tabs.find((definition) => definition.kind === 'idea-file')
+const panelBody = record.bodies.find((entry) => entry.options.key === 'dsh-idea-plugin')
+const fileBody = record.bodies.find((entry) => entry.options.key === 'dsh-idea-plugin-file')
+const fileTitle = record.titles.find((entry) => entry.options.key === 'dsh-idea-plugin-file')
+
+check('apply registers the dictionaries', record.locale !== null && record.locale.ns === 'dsh-idea-plugin')
+check('apply registers the tab type', searchTab !== undefined && searchTab.kind === 'idea-search', searchTab && searchTab.kind)
+check('the tab type is keyed by the package name', searchTab !== undefined && searchTab.id === 'dsh-idea-plugin')
+check('the guide entry carries the translated title', searchTab !== undefined && searchTab.guide[0].title() === 't:tab')
+check('the panel body lands on the right slot', panelBody !== undefined)
+check('the body key matches the tab type id', panelBody !== undefined && panelBody.options.key === 'dsh-idea-plugin')
+check('a file tab type exists and is one-per-open', fileTab !== undefined && fileTab.multiple === true && fileTab.kind === 'idea-file', JSON.stringify(fileTab))
+check('the file body is registered', fileBody !== undefined && fileBody.options.name === 'sidebar.right.pane.tab')
+check('the file title seat is registered', fileTitle !== undefined && fileTitle.options.name === 'sidebar.right.pane.tab.title', JSON.stringify(fileTitle && fileTitle.options))
+check('Ctrl+Shift+N is registered as a command', record.shortcuts !== null && record.shortcuts.id === 'dsh-idea-plugin.search', record.shortcuts && record.shortcuts.id)
+check(
+  'Ctrl+Shift+N opens the panel and focuses search',
+  record.shortcuts !== null && (() => {
+    const resolved = record.shortcuts.resolve({ target: null, source: 'document', modal: null })
+    if (resolved.status !== 'handled') return false
+    resolved.run()
+    return record.opened.length === 1 && record.opened[0].kind === 'idea-search'
+  })(),
+  JSON.stringify(record.opened),
+)
+check('every registration is disposable', record.effects.length === 7, JSON.stringify(record.effects))
+
+// ---------------------------------------------------------------------------
+// Renders: once with no data (first frame) and once after the replies land.
+// ---------------------------------------------------------------------------
+
+const panelProps = { t: (key) => `t:${key}`, sessionId: 's1' }
+const panelFirst = await mount(panelBody.Component, panelProps)
+check('the panel renders without throwing', panelFirst.error === '', panelFirst.error)
+
+// The Git view is where the shared pill helper is used; render it with data.
+let gitError = ''
+let gitText = ''
+try {
+  const panel = await mount(panelBody.Component, panelProps)
+  const gitButton = button(panel.node, 't:gitTab')
+  if (gitButton === undefined) gitError = 'no Git segment found'
+  else {
+    gitButton.props.onClick()
+    const afterSwitch = await panel.settle()
+    const row = nodes(afterSwitch).find((candidate) => candidate.props && typeof candidate.props.onClick === 'function'
+      && String(candidate.props.title ?? '').includes('src/Hello.java'))
+    if (row !== undefined) {
+      row.props.onClick()
+      gitText = text(await panel.settle())
+    } else {
+      gitError = 'no change row found'
+    }
+    gitText = gitText === '' ? text(afterSwitch) : gitText
+  }
+} catch (cause) {
+  gitError = String(cause && cause.message ? cause.message : cause)
+}
+check('the Git view renders with a repository payload', gitError === '' && gitText.includes('main'), gitError || gitText.slice(0, 80))
+
+// File-type tiles: a Java row shows the Java mark, a Markdown row its own.
+let tileError = ''
+let tileMarks = []
+try {
+  const panel = await mount(panelBody.Component, panelProps)
+  const gitButton = button(panel.node, 't:gitTab')
+  if (gitButton === undefined) tileError = 'no Git segment found'
+  else {
+    gitButton.props.onClick()
+    tileMarks = nodes(await panel.settle())
+      .filter((candidate) => candidate.type === 'span' && typeof candidate.props.title === 'string')
+      .map((candidate) => `${String(candidate.props.title)}=${text(candidate)}`)
+  }
+} catch (cause) {
+  tileError = String(cause && cause.message ? cause.message : cause)
+}
+check(
+  'change rows carry file-type tiles',
+  tileError === '' && tileMarks.includes('Java=J') && tileMarks.includes('Markdown=M'),
+  tileError || tileMarks.slice(0, 10).join(','),
+)
+
+// IDEA style grouping: group-by menu, compacted directory rows, expand/collapse
+// all, and the module view.
+let treeError = ''
+let treeText = ''
+const fakeEvent = () => ({ clientX: 12, clientY: 12, preventDefault() {} })
+try {
+  const panel = await mount(panelBody.Component, panelProps)
+  const gitButton = button(panel.node, 't:gitTab')
+  const chooseGroup = async (view, label) => {
+    const control = button(view, 't:groupBy')
+    if (control === undefined) throw new Error('no group-by control')
+    control.props.onClick(fakeEvent())
+    view = await panel.settle()
+    const option = button(view, label)
+    if (option === undefined) throw new Error(`no ${label} option`)
+    option.props.onClick()
+    return await panel.settle()
+  }
+  if (gitButton === undefined) treeError = 'no Git segment found'
+  else {
+    gitButton.props.onClick()
+    let view = await panel.settle()
+    view = await chooseGroup(view, 't:viewDir')
+    if (!text(view).includes('Hello.java')) treeError = 'directory view lost the files'
+    const folder = nodes(view).find((candidate) => candidate.type === 'button'
+      && candidate.props && candidate.props.title === 'src')
+    if (folder === undefined) treeError = treeError || 'no src directory row'
+    const collapse = button(view, 't:collapseAll')
+    if (collapse === undefined) treeError = treeError || 'no collapse-all control'
+    else {
+      collapse.props.onClick()
+      view = await panel.settle()
+      if (text(view).includes('Hello.java')) treeError = 'collapse all left the files open'
+      const expand = button(view, 't:expandAll')
+      if (expand === undefined) treeError = treeError || 'no expand-all control'
+      else {
+        expand.props.onClick()
+        view = await panel.settle()
+        if (!text(view).includes('Hello.java')) treeError = 'expand all did not bring the files back'
+      }
+    }
+    view = await chooseGroup(view, 't:viewModule')
+    treeText = text(view)
+  }
+} catch (cause) {
+  treeError = String(cause && cause.message ? cause.message : cause)
+}
+check(
+  'the change list groups by directory or module with expand and collapse all',
+  treeError === '' && treeText.includes('Hello.java') && treeText.includes('t:repoRoot'),
+  treeError || treeText.slice(0, 120),
+)
+
+// The search view: typing reaches the host after the debounce, and the reply
+// renders as rows — the entry point every file tab is opened from.
+let searchError = ''
+let searchText = ''
+try {
+  const panel = await mount(panelBody.Component, panelProps)
+  const input = nodes(panel.node).find((candidate) => candidate.type === 'input')
+  if (input === undefined) searchError = 'no search input'
+  else {
+    input.props.onChange({ target: { value: 'Hello' } })
+    await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    searchText = text(await panel.settle())
+  }
+} catch (cause) {
+  searchError = String(cause && cause.message ? cause.message : cause)
+}
+check('the search view renders result rows', searchError === '' && searchText.includes('HelloService'), searchError || searchText.slice(0, 120))
+
+const fileProps = {
+  t: (key) => `t:${key}`,
+  useTabInfo: () => ({ tab: { navigation: { params: { root: 'D:/repo', file: 'src/Hello.java', line: 7 }, revision: 1 } } }),
+}
+const fileView = await mount(fileBody.Component, fileProps)
+check('the file tab renders without throwing', fileView.error === '', fileView.error)
+check(
+  'the file tab renders the code once the reply lands',
+  fileView.error === '' && text(fileView.node).includes('public class Hello'),
+  text(fileView.node).slice(0, 120),
+)
+
+const emptyFile = await mount(fileBody.Component, {
+  t: (key) => `t:${key}`,
+  useTabInfo: () => ({ tab: { navigation: { params: {}, revision: 0 } } }),
+})
+check(
+  'the file tab explains missing navigation instead of blanking',
+  emptyFile.error === '' && text(emptyFile.node).includes('t:fileMissingTitle'),
+  emptyFile.error || text(emptyFile.node).slice(0, 80),
+)
+
+const titleView = await mount(fileTitle.Component, {
+  useTabInfo: () => ({ tab: { navigation: { params: { file: 'src/A.java', line: 7 }, revision: 1 } } }),
+})
+check('the file title renders `A.java:7`', titleView.error === '' && text(titleView.node).includes('A.java:7'), titleView.error || text(titleView.node))
+
+// In-file find: the header button opens the bar, a query marks hits and lines.
+let findError = ''
+let findText = ''
+let marks = 0
+try {
+  const view = await mount(fileBody.Component, fileProps)
+  const toggle = nodes(view.node).find((candidate) => candidate.props && candidate.props.title === 't:findTitle')
+  if (toggle === undefined) findError = 'no find button'
+  else {
+    toggle.props.onClick()
+    const opened = await view.settle()
+    const input = nodes(opened).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:findPlaceholder')
+    if (input === undefined) findError = 'no find input'
+    else {
+      input.props.onChange({ target: { value: 'Hello' } })
+      const found = await view.settle()
+      marks = nodes(found).filter((candidate) => candidate.type === 'mark').length
+      findText = text(found)
+    }
+  }
+} catch (cause) {
+  findError = String(cause && cause.message ? cause.message : cause)
+}
+check('Ctrl+F find bar marks every match', findError === '' && marks >= 2, findError || `marks=${String(marks)} text=${findText.slice(0, 80)}`)
+
+// Clicking a search result opens the file tab with its parameters.
+let openError = ''
+let previewOk = false
+let pageOk = false
+let previewText = ''
+try {
+  record.opened.length = 0
+  const panel = await mount(panelBody.Component, panelProps)
+  const input = nodes(panel.node).find((candidate) => candidate.type === 'input')
+  if (input === undefined) openError = 'no search input'
+  else {
+    input.props.onChange({ target: { value: 'Hello' } })
+    await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    const withData = await panel.settle()
+    const row = nodes(withData).find((candidate) => candidate.props && typeof candidate.props.onClick === 'function'
+      && String(candidate.props.title ?? '').includes('Hello'))
+    if (row === undefined) openError = 'no result row'
+    else {
+      // IDEA behaviour: one click previews on the right, Enter opens the tab.
+      row.props.onClick()
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 160))
+      const withPreview = await panel.settle()
+      previewText = text(withPreview)
+      previewOk = previewText.includes('public class Hello')
+      const searchCall = record.requests.filter((call) => call.path === '/index/search').pop()
+      pageOk = searchCall !== undefined && searchCall.body !== null
+        && searchCall.body.limit === 100 && searchCall.body.offset === 0
+      row.props.onDoubleClick()
+      const opened = record.opened.find((call) => call.kind === 'idea-file')
+      if (opened === undefined) openError = 'openTab was not called'
+      else if (!opened.params || opened.params.file !== 'src/Hello.java') openError = `bad params ${JSON.stringify(opened.params)}`
+    }
+  }
+} catch (cause) {
+  openError = String(cause && cause.message ? cause.message : cause)
+}
+check('a search result opens the file tab with its file', openError === '', openError)
+check('one click previews the source on the right', previewOk,
+  `preview calls=${String(record.previewReplies.length)} lines=${String(record.previewReplies.at(-1)?.lines?.length)} text=${previewText.slice(-160)}`)
+check('the query carries a page and a page size', pageOk, 'search request was not paginated')
+
+// "Go to File": the third view asks the walk, not the language index.
+let filesError = ''
+let filesText = ''
+let filesCall = null
+try {
+  const panel = await mount(panelBody.Component, panelProps)
+  const filesSegment = button(panel.node, 't:filesTab')
+  if (filesSegment === undefined) filesError = 'no Files segment'
+  else {
+    filesSegment.props.onClick()
+    const withInput = await panel.settle()
+    const input = nodes(withInput).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:filePlaceholder')
+    if (input === undefined) filesError = 'no file search input'
+    else {
+      input.props.onChange({ target: { value: 'Hello' } })
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 320))
+      const withData = await panel.settle()
+      filesText = text(withData)
+      filesCall = record.requests.filter((call) => call.path === '/index/files').pop()
+      if (filesCall === undefined) filesError = '/index/files was not requested'
+      else if (filesCall.body === null || filesCall.body.limit !== 100 || filesCall.body.offset !== 0) {
+        filesError = `bad paging ${JSON.stringify(filesCall.body)}`
+      } else if (!/HelloGuide\.md/.test(filesText)) filesError = 'file rows not rendered'
+    }
+  }
+} catch (cause) {
+  filesError = String(cause && cause.message ? cause.message : cause)
+}
+check('the Files view searches by path with paging', filesError === '', filesError || filesText.slice(-160))
+
+// Environment check: a healthy install says nothing, a broken one says what and
+// how to fix it — the difference between "empty panel" and "install git".
+let envClean = null
+let envShown = ''
+try {
+  const panel = await mount(panelBody.Component, panelProps)
+  envClean = nodes(panel.node).some((candidate) => candidate.props && candidate.props['data-idea-env'] === '1')
+  envReply = {
+    ok: false,
+    checks: [
+      { id: 'node', status: 'ok', required: true, data: { version: 'v22.0.0', platform: 'win32/x64' } },
+      { id: 'git', status: 'warn', required: false, data: {}, fix: 'winget install --id Git.Git -e --source winget' },
+      { id: 'cache', status: 'warn', required: false, data: { dir: 'C:/tmp/x', reason: 'EACCES' } },
+    ],
+    node: 'v22.0.0',
+    platform: 'win32/x64',
+  }
+  const broken = await mount(panelBody.Component, panelProps)
+  envShown = text(broken.node)
+} catch (cause) {
+  envShown = String(cause && cause.message ? cause.message : cause)
+}
+check('a healthy environment shows no banner', envClean === false, 'banner rendered without issues')
+check('a broken environment names the issue and its fix', /t:envTitle/.test(envShown) && /winget install/.test(envShown) && /t:env_cache/.test(envShown), envShown.slice(-200))
+
+if (failures.length > 0) {
+  console.log(`\n${failures.length} check(s) failed`)
+  process.exitCode = 1
+} else {
+  console.log('\nall checks passed')
+}

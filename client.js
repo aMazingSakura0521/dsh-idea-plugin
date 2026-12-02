@@ -1,0 +1,2913 @@
+/**
+ * dsh-idea-plugin browser half.
+ *
+ * Registers one right-sidebar tab type (`idea-search`) with a guide entry, and
+ * the panel body that talks to the host half over `/dsh-idea-plugin/api`.
+ *
+ * Framework contract used here:
+ * - A client bundle registers a lazy factory whose id equals the package name.
+ * - `inject` lists the services this half needs; the panel renders only when
+ *   they exist.
+ * - Every registration goes inside `ctx.effect(...)` so unloading the plugin
+ *   removes it.
+ * - Tab types are registered in two stages: the static definition
+ *   (`sidebarRightTabs.register`) and the body keyed by the definition id under
+ *   `sidebar.right.pane.tab`.
+ *
+ * The panel is read-only: it searches the host's Java type index, previews a
+ * file region, and shows Git state. Nothing here writes to the workspace.
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-idea-plugin',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    const NS = 'dsh-idea-plugin'
+    const KIND = 'idea-search'
+    /** One tab per opened file: `multiple` pages need their own kind + id. */
+    const FILE_KIND = 'idea-file'
+    const FILE_ID = 'dsh-idea-plugin-file'
+    const API = '/dsh-idea-plugin/api'
+    /** How long typing must pause before a query is sent. */
+    const DEBOUNCE_MS = 220
+    /** How often to re-ask while the host is still building the index. */
+    const BUILD_POLL_MS = 600
+    /** Row height of the code viewer, in pixels (used to scroll to a line). */
+    const CODE_LINE_HEIGHT = 20
+    /** Page sizes the result list offers; the host accepts up to 500 per page. */
+    const PAGE_SIZES = [50, 100, 200, 500]
+    const DEFAULT_PAGE_SIZE = 100
+    /** Declaration-kind tabs above the results, in the order they are shown. */
+    const KIND_FILTERS = ['class', 'interface', 'enum', 'annotation']
+    /** How long the result list waits before fetching the preview of a new row. */
+    const PREVIEW_DEBOUNCE_MS = 80
+    /** Set in `apply`; the panel body has no `ctx` of its own to open tabs with. */
+    let hostContext = null
+    /** Last seeded view/root, so a new tab opens on the same workspace. */
+    const seedStore = { project: null }
+
+    /**
+     * What every file tab we opened should draw, by token. The body and the title
+     * seat both read it, so a file opens even if the tab record's navigation
+     * params are not reachable from the component.
+     *
+     * Bounded: a session can open hundreds of tabs, and each payload holds no
+     * file content, but an unbounded map in a long-lived page is still a leak.
+     * The oldest entries are dropped first; a closed tab's token then falls back
+     * to its own navigation params.
+     */
+    const FILE_TARGETS_KEPT = 200
+    const openFiles = new Map()
+    let openFilesToken = 0
+
+    /** Remember one file target; the token travels in the tab's `params`. */
+    function rememberFile(payload) {
+      openFilesToken += 1
+      openFiles.set(openFilesToken, payload)
+      while (openFiles.size > FILE_TARGETS_KEPT) {
+        const oldest = openFiles.keys().next()
+        if (oldest.done === true) break
+        openFiles.delete(oldest.value)
+      }
+      return openFilesToken
+    }
+
+    /** The target to draw: this tab's token, then its params, then the latest open. */
+    function filePayloadOf(params) {
+      const token = params !== null && typeof params === 'object' && typeof params.token === 'number' ? params.token : 0
+      const stored = openFiles.get(token)
+      if (stored !== undefined) return stored
+      if (params !== null && typeof params === 'object' && typeof params.file === 'string' && params.file !== '') return params
+      return openFilesToken > 0 ? openFiles.get(openFilesToken) ?? null : null
+    }
+
+    /** Copy through the async clipboard, falling back to a hidden textarea. */
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text)
+        return true
+      } catch { /* the fallback below */ }
+      try {
+        const area = document.createElement('textarea')
+        area.value = text
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        const copied = document.execCommand('copy')
+        area.remove()
+        return copied === true
+      } catch {
+        return false
+      }
+    }
+
+    /** A transient "已复制…" line; the timer clears itself. */
+    function useToast() {
+      const [toast, setToast] = React.useState('')
+      const timer = React.useRef(0)
+      const show = React.useCallback((message) => {
+        setToast(message)
+        clearTimeout(timer.current)
+        timer.current = setTimeout(() => setToast(''), 1600)
+      }, [])
+      React.useEffect(() => () => { clearTimeout(timer.current) }, [])
+      return { toast, show }
+    }
+
+    /** A small right-click menu: `open(event, items)` anchors it at the pointer. */
+    function useContextMenu() {
+      const [menu, setMenu] = React.useState(null)
+      const open = React.useCallback((event, items) => {
+        if (event !== null && typeof event === 'object' && typeof event.preventDefault === 'function') event.preventDefault()
+        if (!Array.isArray(items) || items.length === 0) return
+        const width = 200
+        const height = 34 * items.length + 8
+        const maxX = (window.innerWidth || 1024) - width - 8
+        const maxY = (window.innerHeight || 768) - height - 8
+        setMenu({
+          x: Math.max(4, Math.min(event?.clientX ?? 0, maxX)),
+          y: Math.max(4, Math.min(event?.clientY ?? 0, maxY)),
+          items,
+        })
+      }, [])
+      const close = React.useCallback(() => setMenu(null), [])
+      React.useEffect(() => {
+        if (menu === null) return undefined
+        const onDown = () => close()
+        const onKey = (event) => { if (event.key === 'Escape') close() }
+        document.addEventListener('mousedown', onDown)
+        document.addEventListener('scroll', onDown, true)
+        document.addEventListener('keydown', onKey)
+        return () => {
+          document.removeEventListener('mousedown', onDown)
+          document.removeEventListener('scroll', onDown, true)
+          document.removeEventListener('keydown', onKey)
+        }
+      }, [menu, close])
+      return { menu, open, close }
+    }
+
+    /** The name a declaration line declares (`class Foo`, `record Bar(...)`), if any. */
+    function declaredName(text) {
+      const match = /(?:^|[^\w$])(?:class|interface|enum|record|@interface)\s+([A-Za-z_$][\w$]*)/.exec(String(text ?? ''))
+      return match === null ? '' : match[1]
+    }
+
+    /** One right-click menu item. */
+    function menuItem(label, action) {
+      return { label, action }
+    }
+
+    /** The floating menu itself; it dies on the first outside click, Esc, or scroll. */
+    function ContextMenu(props) {
+      const menu = props.menu
+      const close = props.close
+      if (menu === null) return null
+      return h('div', {
+        role: 'menu',
+        style: { ...styles.menu, left: `${String(menu.x)}px`, top: `${String(menu.y)}px` },
+        onMouseDown: (event) => { event.stopPropagation() },
+        onContextMenu: (event) => { event.preventDefault() },
+      }, menu.items.map((item, index) => h('button', {
+        key: `menu:${String(index)}`,
+        type: 'button',
+        role: 'menuitem',
+        style: styles.menuItem,
+        onMouseEnter: (event) => { event.currentTarget.style.background = HOVER },
+        onMouseLeave: (event) => { event.currentTarget.style.background = 'transparent' },
+        onClick: () => {
+          close()
+          item.action()
+        },
+      }, item.label)))
+    }
+
+    /** Prefix every console line so a DSH log can be filtered by plugin. */
+    const LOG = '[dsh-idea-plugin]'
+
+    /**
+     * Report a failed registration or render. The panel has no other error
+     * surface, and pply must never throw out of ctx.effect.
+     * @param {string} what - short label of the step that failed.
+     * @param {unknown} cause - the thrown value.
+     */
+    function report(what, cause) {
+      try {
+        console.warn(LOG, what + ' failed', cause)
+      } catch { /* logging must never break the panel */ }
+    }
+
+    /**
+     * Fans "focus the search box" out to the mounted panel. The shortcut runs in
+     * `apply`, outside the panel's React tree, so the two meet here rather than
+     * through props.
+     * @type {{ version: number, listeners: Set<() => void> }}
+     */
+    const focusRequests = { version: 0, listeners: new Set() }
+
+    /** Ask the mounted panel to switch to search and focus its input. */
+    function requestSearchFocus() {
+      focusRequests.version += 1
+      for (const listener of focusRequests.listeners) listener()
+    }
+
+    /** POST one JSON request to the host half and unwrap its error shape. */
+    async function post(route, body) {
+      const response = await fetch(`${API}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        const error = data && data.error ? data.error : {}
+        throw new Error(error.message || `HTTP ${response.status}`)
+      }
+      return data
+    }
+
+    // ---------------------------------------------------------------------
+    // Presentation
+    // ---------------------------------------------------------------------
+
+    const MONO = 'var(--ds-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace)'
+    const BORDER = 'var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.20))'
+    const LABEL = 'var(--dsw-alias-label-primary, inherit)'
+    const LABEL_2 = 'var(--dsw-alias-label-secondary, rgba(200, 200, 200, 0.85))'
+    const LABEL_3 = 'var(--dsw-alias-label-tertiary, rgba(160, 160, 160, 0.85))'
+    const HOVER = 'var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12))'
+    const ACTIVE = 'var(--dsw-alias-interactive-bg-active, rgba(127, 127, 127, 0.18))'
+    const LAYER_1 = 'var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.06))'
+    const LAYER_2 = 'var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.12))'
+
+    /** One tone per semantic state; the text token plus a tinted pill fill. */
+    const TONES = {
+      success: { fg: 'var(--dsw-alias-state-success-primary, #3fb950)', bg: 'rgba(63, 185, 80, 0.14)', border: 'rgba(63, 185, 80, 0.32)' },
+      warn: { fg: 'var(--dsw-alias-state-warn-primary, #d29922)', bg: 'rgba(210, 153, 34, 0.14)', border: 'rgba(210, 153, 34, 0.32)' },
+      error: { fg: 'var(--dsw-alias-state-error-primary, #f85149)', bg: 'rgba(248, 81, 73, 0.14)', border: 'rgba(248, 81, 73, 0.32)' },
+      brand: { fg: 'var(--dsw-alias-state-business-primary, #58a6ff)', bg: 'rgba(88, 166, 255, 0.14)', border: 'rgba(88, 166, 255, 0.32)' },
+      muted: { fg: LABEL_3, bg: LAYER_2, border: BORDER },
+    }
+
+    /** Porcelain-v2 letter → tone. */
+    function changeTone(change) {
+      switch (String(change || '').trim().charAt(0)) {
+        case 'A': return 'success'
+        case 'M':
+        case 'T': return 'warn'
+        case 'D':
+        case 'U': return 'error'
+        case 'R':
+        case 'C': return 'brand'
+        default: return 'muted'
+      }
+    }
+
+    /** Declaration kind → tone, so classes, interfaces and records read apart. */
+    function kindTone(kind) {
+      switch (kind) {
+        case 'class': return 'brand'
+        case 'interface':
+        case 'annotation': return 'success'
+        case 'enum': return 'warn'
+        case 'record': return 'error'
+        default: return 'muted'
+      }
+    }
+
+    /** First letter of a kind, for the 18px badge. */
+    function kindLetter(kind) {
+      if (kind === 'annotation') return '@'
+      return String(kind || '?').charAt(0).toUpperCase()
+    }
+
+    /** `dir/` and `name` split, so the filename can carry the weight. */
+    function splitPath(path) {
+      const text = String(path || '')
+      const cut = text.lastIndexOf('/')
+      return cut < 0 ? { dir: '', name: text } : { dir: text.slice(0, cut + 1), name: text.slice(cut + 1) }
+    }
+
+    /**
+     * Nest changed paths into the directory tree the Git view folds open, the
+     * way IDEA groups a change list. Each node keeps its files and its children
+     * so one pass can render and count them.
+     *
+     * @param {Array<{path: string}>} items
+     * @returns {{ dirs: Map<string, any>, files: Array<any> }}
+     */
+    function buildChangeTree(items) {
+      const root = { dirs: new Map(), files: [] }
+      for (const item of items) {
+        const parts = String(item.path || '').split('/')
+        let node = root
+        for (const part of parts.slice(0, -1)) {
+          let child = node.dirs.get(part)
+          if (child === undefined) {
+            child = { dirs: new Map(), files: [] }
+            node.dirs.set(part, child)
+          }
+          node = child
+        }
+        node.files.push(item)
+      }
+      return root
+    }
+
+    /**
+     * File-type tiles for the change list, the way VS Code and GitHub Desktop
+     * show them: the language mark on its brand colour, one glyph per family.
+     * `dark` means the tile colour is light enough to need dark text.
+     */
+    const FILE_TYPES = {
+      java: { label: 'J', color: '#d97742', name: 'Java' },
+      kt: { label: 'K', color: '#a97bff', name: 'Kotlin' },
+      kts: { label: 'K', color: '#a97bff', name: 'Kotlin script' },
+      groovy: { label: 'G', color: '#4298b8', name: 'Groovy' },
+      scala: { label: 'S', color: '#c22d40', name: 'Scala' },
+      xml: { label: 'X', color: '#f0883e', name: 'XML' },
+      json: { label: '{ }', color: '#cbcb41', dark: true, name: 'JSON' },
+      yml: { label: 'Y', color: '#cb171e', name: 'YAML' },
+      yaml: { label: 'Y', color: '#cb171e', name: 'YAML' },
+      properties: { label: 'P', color: '#7cb342', name: 'Properties' },
+      toml: { label: 'T', color: '#9c4221', name: 'TOML' },
+      md: { label: 'M', color: '#519aba', name: 'Markdown' },
+      markdown: { label: 'M', color: '#519aba', name: 'Markdown' },
+      html: { label: '<>', color: '#e34c26', name: 'HTML' },
+      htm: { label: '<>', color: '#e34c26', name: 'HTML' },
+      css: { label: '#', color: '#7c5db0', name: 'CSS' },
+      scss: { label: 'S', color: '#c6538c', name: 'SCSS' },
+      js: { label: 'JS', color: '#e8d44d', dark: true, name: 'JavaScript' },
+      mjs: { label: 'JS', color: '#e8d44d', dark: true, name: 'JavaScript' },
+      cjs: { label: 'JS', color: '#e8d44d', dark: true, name: 'JavaScript' },
+      jsx: { label: 'JS', color: '#61dafb', dark: true, name: 'React' },
+      ts: { label: 'TS', color: '#3178c6', name: 'TypeScript' },
+      tsx: { label: 'TS', color: '#3178c6', name: 'TypeScript' },
+      py: { label: 'PY', color: '#3572a5', name: 'Python' },
+      cs: { label: 'C#', color: '#178600', name: 'C#' },
+      c: { label: 'C', color: '#6b7f95', name: 'C' },
+      h: { label: 'H', color: '#6b7f95', name: 'C header' },
+      cpp: { label: 'C+', color: '#f34b7d', name: 'C++' },
+      hpp: { label: 'C+', color: '#f34b7d', name: 'C++ header' },
+      go: { label: 'GO', color: '#00add8', dark: true, name: 'Go' },
+      rs: { label: 'RS', color: '#dea584', dark: true, name: 'Rust' },
+      rb: { label: 'RB', color: '#701516', name: 'Ruby' },
+      php: { label: 'P', color: '#4f5d95', name: 'PHP' },
+      sql: { label: 'SQL', color: '#e38c00', dark: true, name: 'SQL' },
+      sh: { label: '$', color: '#89e051', dark: true, name: 'Shell' },
+      bash: { label: '$', color: '#89e051', dark: true, name: 'Shell' },
+      zsh: { label: '$', color: '#89e051', dark: true, name: 'Shell' },
+      ps1: { label: 'PS', color: '#89e051', dark: true, name: 'PowerShell' },
+      bat: { label: 'B', color: '#89e051', dark: true, name: 'Batch' },
+      gradle: { label: 'GR', color: '#5c9e6b', name: 'Gradle' },
+      dockerfile: { label: 'D', color: '#2496ed', name: 'Dockerfile' },
+      png: { label: 'IMG', color: '#a074c4', name: 'Image' },
+      jpg: { label: 'IMG', color: '#a074c4', name: 'Image' },
+      jpeg: { label: 'IMG', color: '#a074c4', name: 'Image' },
+      gif: { label: 'IMG', color: '#a074c4', name: 'Image' },
+      webp: { label: 'IMG', color: '#a074c4', name: 'Image' },
+      svg: { label: 'SVG', color: '#ffb13b', dark: true, name: 'SVG' },
+      ico: { label: 'ICO', color: '#a074c4', name: 'Icon' },
+      pdf: { label: 'PDF', color: '#d9534f', name: 'PDF' },
+      lock: { label: 'L', color: '#9aa4b2', name: 'Lock file' },
+      txt: { label: 'TXT', color: '#9aa4b2', name: 'Text' },
+      log: { label: 'LOG', color: '#9aa4b2', name: 'Log' },
+      gitignore: { label: 'GIT', color: '#6e7681', name: 'Git ignore' },
+      gitattributes: { label: 'GIT', color: '#6e7681', name: 'Git attributes' },
+      editorconfig: { label: 'EC', color: '#6e7681', name: 'Editor config' },
+      env: { label: 'ENV', color: '#6e7681', name: 'Environment' },
+      jar: { label: 'JAR', color: '#c9a227', dark: true, name: 'Jar' },
+      class: { label: 'CL', color: '#c9a227', dark: true, name: 'Class' },
+    }
+
+    /** Which tile a path gets: extension first, then bare-dotfile names. */
+    function fileTypeOf(name) {
+      const text = String(name || '')
+      const lower = text.toLowerCase()
+      const cut = lower.lastIndexOf('.')
+      const ext = cut > 0 ? lower.slice(cut + 1) : lower.startsWith('.') ? lower.slice(1) : ''
+      const known = FILE_TYPES[ext]
+      if (known !== undefined) return known
+      if (ext !== '' && /^[a-z0-9]{1,4}$/.test(ext)) {
+        return { label: ext.slice(0, 2).toUpperCase(), color: '#6e7681', name: ext.toUpperCase() }
+      }
+      return { label: '·', color: '#6e7681', name: 'File' }
+    }
+
+    /** The little coloured file-type tile in front of a file name. */
+    function fileTypeTile(name) {
+      const type = fileTypeOf(name)
+      return h('span', {
+        style: {
+          ...styles.typeTile,
+          background: type.color,
+          color: type.dark === true ? '#0b0d12' : '#ffffff',
+        },
+        title: type.name ?? '',
+      }, type.label)
+    }
+
+    /** The package and enclosing types of a declaration, without its own name. */
+    function containerOf(entry) {
+      const fqcn = String(entry.fqcn || '')
+      const name = String(entry.name || '')
+      if (fqcn.length > name.length) return fqcn.slice(0, fqcn.length - name.length - 1)
+      return entry.package || ''
+    }
+
+    /** One diff line → what it is, so each row can be coloured by its role. */
+    function diffRows(text) {
+      if (!text) return []
+      return String(text).split('\n').map((line) => {
+        let kind = 'ctx'
+        if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('new file')
+          || line.startsWith('deleted file') || line.startsWith('old mode') || line.startsWith('new mode')
+          || line.startsWith('similarity ') || line.startsWith('rename ') || line.startsWith('\\')) kind = 'meta'
+        else if (line.startsWith('@@')) kind = 'hunk'
+        else if (line.startsWith('+++') || line.startsWith('---')) kind = 'meta'
+        else if (line.startsWith('+')) kind = 'add'
+        else if (line.startsWith('-')) kind = 'del'
+        return { text: line, kind }
+      })
+    }
+
+    /** `+n −m` for the diff header, ignoring the `+++`/`---` file markers. */
+    function diffStats(rows) {
+      let added = 0
+      let removed = 0
+      for (const row of rows) {
+        if (row.kind === 'add') added += 1
+        else if (row.kind === 'del') removed += 1
+      }
+      return { added, removed }
+    }
+
+    /** Per-line colour for the diff body. */
+    function diffLineStyle(kind) {
+      // Changed lines are amber and bold: green-on-green (and red-on-red) is hard
+      // to read on the dark panel, and the +/− gutter already says which is which.
+      if (kind === 'add') {
+        return {
+          background: 'var(--dsw-alias-file-diff-added-bg, rgba(63, 185, 80, 0.10))',
+          color: 'var(--dsw-alias-state-warn-primary, #e3b341)',
+          fontWeight: '600',
+        }
+      }
+      if (kind === 'del') {
+        return {
+          background: 'var(--dsw-alias-file-diff-deleted-bg, rgba(248, 81, 73, 0.10))',
+          color: 'var(--dsw-alias-state-warn-primary, #e3b341)',
+          fontWeight: '600',
+        }
+      }
+      if (kind === 'hunk') {
+        return { background: LAYER_2, color: 'var(--dsw-alias-state-business-primary, #58a6ff)', fontWeight: '600' }
+      }
+      if (kind === 'meta') return { color: LABEL_3 }
+      return { color: LABEL_2, fontWeight: '500' }
+    }
+
+    /** Inline 16px line icons, stroke-based so they inherit `currentColor`. */
+    function Icon(props) {
+      const size = props && props.size ? props.size : 14
+      const shapes = {
+        search: [{ d: 'M7 12.5a5.5 5.5 0 1 1 0-11 5.5 5.5 0 0 1 0 11Z' }, { d: 'M11.2 11.2 14.5 14.5' }],
+        refresh: [{ d: 'M13.5 8a5.5 5.5 0 1 1-1.7-4' }, { d: 'M13.5 2.5V6H10' }],
+        branch: [{ d: 'M4.5 4.5v7' }, { d: 'M4.5 7.5h4a2.5 2.5 0 0 1 2.5 2.5v1.5' }, { c: [4.5, 3.5, 1.3] }, { c: [11, 12.8, 1.3] }],
+        folder: [{ d: 'M2.5 4.5h4l1.2 1.5h5.8v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z' }],
+        check: [{ d: 'M3.5 8.5 6.5 11.5 12.5 4.5' }],
+        file: [{ d: 'M4 2.5h5l3 3v8h-8Z' }, { d: 'M9 2.5v3h3' }],
+        arrow: [{ d: 'M5 8h6' }, { d: 'M8.5 5.5 11 8l-2.5 2.5' }],
+        close: [{ d: 'M4.5 4.5 11.5 11.5' }, { d: 'M11.5 4.5 4.5 11.5' }],
+        alert: [{ d: 'M8 2.5 14 13.5H2Z' }, { d: 'M8 6.5v3' }, { c: [8, 11.6, 0.5] }],
+      }
+      const list = shapes[props && props.name ? props.name : 'file'] || shapes.file
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: '1.4',
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        style: { flex: '0 0 auto', display: 'block' },
+      }, ...list.map((shape, at) => (shape.c
+        ? h('circle', { key: at, cx: shape.c[0], cy: shape.c[1], r: shape.c[2] })
+        : h('path', { key: at, d: shape.d }))))
+    }
+
+    const styles = {
+      root: {
+        display: 'flex',
+        flexDirection: 'column',
+        height: '100%',
+        minHeight: '0',
+        boxSizing: 'border-box',
+        color: LABEL,
+        fontSize: '13px',
+        background: 'transparent',
+      },
+      header: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        padding: '8px 10px',
+        borderBottom: `1px solid ${BORDER}`,
+        flex: '0 0 auto',
+      },
+      segmented: {
+        display: 'inline-flex',
+        gap: '2px',
+        padding: '2px',
+        borderRadius: '9px',
+        background: LAYER_2,
+      },
+      segment: {
+        padding: '4px 10px',
+        borderRadius: '7px',
+        border: 'none',
+        background: 'transparent',
+        color: LABEL_2,
+        fontSize: '12px',
+        fontWeight: '500',
+        lineHeight: '18px',
+        cursor: 'pointer',
+      },
+      segmentActive: {
+        background: 'var(--dsw-alias-bg-base, rgba(255, 255, 255, 0.06))',
+        color: LABEL,
+        boxShadow: '0 1px 2px rgba(0, 0, 0, 0.28)',
+      },
+      count: {
+        marginLeft: '4px',
+        fontFamily: MONO,
+        fontSize: '10.5px',
+        color: LABEL_3,
+      },
+      iconButton: {
+        width: '28px',
+        height: '28px',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '0',
+        borderRadius: '7px',
+        border: '1px solid transparent',
+        background: 'transparent',
+        color: LABEL_2,
+        cursor: 'pointer',
+      },
+      inputRow: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '8px 10px 6px',
+        flex: '0 0 auto',
+      },
+      inputShell: {
+        flex: '1 1 auto',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        minWidth: '0',
+        height: '30px',
+        padding: '0 8px',
+        borderRadius: '8px',
+        border: `1px solid ${BORDER}`,
+        background: LAYER_1,
+        color: LABEL_3,
+      },
+      input: {
+        flex: '1 1 auto',
+        minWidth: '0',
+        padding: '0',
+        border: 'none',
+        outline: 'none',
+        background: 'transparent',
+        color: LABEL,
+        fontSize: '12px',
+        fontFamily: MONO,
+      },
+      progressTrack: {
+        height: '2px',
+        margin: '0 10px 6px',
+        borderRadius: '999px',
+        background: LAYER_2,
+        overflow: 'hidden',
+        flex: '0 0 auto',
+      },
+      progressFill: {
+        height: '100%',
+        borderRadius: '999px',
+        background: 'var(--dsw-alias-brand-primary, #58a6ff)',
+        transition: 'width 240ms ease',
+      },
+      scroll: { flex: '1 1 auto', minHeight: '0', overflowY: 'auto', overflowX: 'hidden' },
+      repoCard: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px',
+        padding: '10px 12px',
+        borderBottom: `1px solid ${BORDER}`,
+        flex: '0 0 auto',
+      },
+      branchRow: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: '0' },
+      branchName: { fontFamily: MONO, fontSize: '12.5px', fontWeight: '600', color: LABEL, whiteSpace: 'nowrap' },
+      upstream: {
+        fontFamily: MONO,
+        fontSize: '11px',
+        color: LABEL_3,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+        minWidth: '0',
+      },
+      pill: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '3px',
+        padding: '1px 6px',
+        borderRadius: '999px',
+        border: '1px solid',
+        fontFamily: MONO,
+        fontSize: '10.5px',
+        fontWeight: '600',
+        lineHeight: '15px',
+      },
+      cleanRow: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: LABEL_3 },
+      section: { display: 'flex', alignItems: 'baseline', gap: '6px', padding: '10px 12px 4px' },
+      sectionTitle: {
+        fontSize: '10.5px',
+        fontWeight: '600',
+        letterSpacing: '0.07em',
+        textTransform: 'uppercase',
+        color: LABEL_3,
+      },
+      sectionCount: { fontFamily: MONO, fontSize: '10.5px', color: LABEL_3 },
+      list: { display: 'flex', flexDirection: 'column', gap: '1px', padding: '0 6px 6px' },
+      row: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        width: '100%',
+        padding: '6px 8px',
+        borderRadius: '8px',
+        border: '1px solid transparent',
+        background: 'transparent',
+        color: 'inherit',
+        textAlign: 'left',
+        cursor: 'pointer',
+        minWidth: '0',
+      },
+      rowActive: { background: ACTIVE, borderColor: BORDER },
+      badge: {
+        flex: '0 0 auto',
+        width: '18px',
+        height: '18px',
+        borderRadius: '5px',
+        border: '1px solid',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        fontFamily: MONO,
+        fontSize: '10px',
+        fontWeight: '700',
+        lineHeight: '1',
+      },
+      fileText: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: '0', flex: '1 1 auto' },
+      fileName: { fontSize: '12.5px', fontWeight: '500', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      fileDir: {
+        fontFamily: MONO,
+        fontSize: '10.5px',
+        color: LABEL_3,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      stagedDot: { flex: '0 0 auto', width: '6px', height: '6px', borderRadius: '999px' },
+      typeTile: {
+        flex: '0 0 auto',
+        width: '16px',
+        height: '16px',
+        borderRadius: '4px',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        fontFamily: MONO,
+        fontWeight: '700',
+        fontSize: '7.5px',
+        lineHeight: '1',
+        letterSpacing: '-0.3px',
+        userSelect: 'none',
+      },
+      changeLetter: {
+        flex: '0 0 auto',
+        width: '12px',
+        textAlign: 'center',
+        fontFamily: MONO,
+        fontSize: '10px',
+        fontWeight: '700',
+      },
+      centered: {
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: '8px',
+        padding: '28px 24px',
+        textAlign: 'center',
+        color: LABEL_3,
+      },
+      centeredTitle: { fontSize: '12.5px', fontWeight: '600', color: LABEL_2 },
+      centeredText: { fontSize: '11.5px', lineHeight: '1.65', color: LABEL_3 },
+      hint: { padding: '12px 14px', fontSize: '11.5px', lineHeight: '1.6', color: LABEL_3 },
+      errorBar: {
+        margin: '0 10px 6px',
+        padding: '6px 8px',
+        borderRadius: '8px',
+        border: '1px solid rgba(248, 81, 73, 0.32)',
+        background: 'rgba(248, 81, 73, 0.12)',
+        color: 'var(--dsw-alias-state-error-primary, #f85149)',
+        fontSize: '11.5px',
+        lineHeight: '1.5',
+        wordBreak: 'break-word',
+        flex: '0 0 auto',
+      },
+      diffCard: {
+        display: 'flex',
+        flexDirection: 'column',
+        borderTop: `1px solid ${BORDER}`,
+        flex: '0 1 auto',
+        minHeight: '0',
+        maxHeight: '48%',
+      },
+      cardHeader: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '6px 12px',
+        borderBottom: `1px solid ${BORDER}`,
+        background: LAYER_1,
+        flex: '0 0 auto',
+      },
+      cardTitle: {
+        flex: '1 1 auto',
+        minWidth: '0',
+        fontFamily: MONO,
+        fontSize: '11px',
+        color: LABEL_2,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      diffBody: {
+        flex: '1 1 auto',
+        minHeight: '60px',
+        overflow: 'auto',
+        padding: '4px 0',
+        fontFamily: '"JetBrains Mono", Consolas, "SimHei", "Microsoft YaHei", monospace',
+        fontSize: '12px',
+        fontWeight: '600',
+        lineHeight: '1.6',
+        color: LABEL_2,
+      },
+      diffLine: { display: 'flex', minWidth: 'max-content', whiteSpace: 'pre' },
+      diffGutter: {
+        flex: '0 0 auto',
+        width: '26px',
+        paddingRight: '8px',
+        textAlign: 'right',
+        color: 'var(--dsw-alias-label-tertiary, rgba(160, 160, 160, 0.7))',
+        userSelect: 'none',
+      },
+      previewLine: { display: 'flex', minWidth: 'max-content', whiteSpace: 'pre' },
+      previewNumber: {
+        flex: '0 0 auto',
+        width: '40px',
+        paddingRight: '10px',
+        textAlign: 'right',
+        color: LABEL_3,
+        userSelect: 'none',
+        opacity: '0.75',
+      },
+      previewText: { paddingRight: '12px', color: LABEL_2 },
+      codeScroll: {
+        flex: '1 1 auto',
+        minHeight: '0',
+        maxHeight: '100%',
+        overflow: 'auto',
+        padding: '6px 0',
+        fontFamily: MONO,
+        fontSize: '11.5px',
+        lineHeight: `${String(CODE_LINE_HEIGHT)}px`,
+      },
+      codeRow: {
+        display: 'flex',
+        minWidth: 'max-content',
+        whiteSpace: 'pre',
+        borderLeft: '2px solid transparent',
+      },
+      codeHit: {
+        background: 'rgba(59, 130, 246, 0.14)',
+        borderLeft: '2px solid var(--dsw-alias-state-business-primary, #3b82f6)',
+      },
+      codeNumber: {
+        flex: '0 0 auto',
+        width: '42px',
+        paddingRight: '10px',
+        textAlign: 'right',
+        color: LABEL_3,
+        userSelect: 'none',
+        opacity: '0.7',
+      },
+      codeText: { paddingRight: '14px', color: LABEL_2 },
+      codeMarkerIdle: { flex: '0 0 auto', width: '2px' },
+      codeMarker: { flex: '0 0 auto', width: '2px', background: 'var(--dsw-alias-state-warn-primary, #f5a524)' },
+      codeMatchRow: { background: 'rgba(245, 165, 36, 0.08)' },
+      codeNumberMarked: {
+        color: 'var(--dsw-alias-state-warn-primary, #f5a524)',
+        fontWeight: '600',
+        opacity: '1',
+      },
+      findBar: {
+        flex: '0 0 auto',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '4px',
+        padding: '5px 6px',
+        borderBottom: `1px solid ${BORDER}`,
+        background: LAYER_1,
+      },
+      findInput: {
+        flex: '1 1 auto',
+        minWidth: '0',
+        padding: '3px 7px',
+        fontFamily: MONO,
+        fontSize: '11.5px',
+        color: 'var(--dsw-alias-label-primary, #e6edf3)',
+        background: 'var(--dsw-alias-bg-layer-2, rgba(255,255,255,0.04))',
+        border: `1px solid ${BORDER}`,
+        borderRadius: '5px',
+        outline: 'none',
+      },
+      findCount: {
+        flex: '0 0 auto',
+        minWidth: '36px',
+        textAlign: 'right',
+        fontFamily: MONO,
+        fontSize: '10.5px',
+        color: LABEL_3,
+      },
+      findCountMiss: { color: 'var(--dsw-alias-state-error-primary, #f85149)' },
+      findButton: {
+        flex: '0 0 auto',
+        width: '20px',
+        height: '20px',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '0',
+        fontSize: '11px',
+        lineHeight: '1',
+        color: LABEL_2,
+        background: 'transparent',
+        border: `1px solid ${BORDER}`,
+        borderRadius: '4px',
+        cursor: 'pointer',
+      },
+      findMark: {
+        padding: '0 1px',
+        borderRadius: '2px',
+        color: 'inherit',
+        background: 'rgba(245, 165, 36, 0.28)',
+      },
+      findMarkActive: {
+        padding: '0 1px',
+        borderRadius: '2px',
+        color: 'var(--dsw-alias-label-primary, #0b0d12)',
+        background: 'var(--dsw-alias-state-warn-primary, #f5a524)',
+      },
+      iconButtonOn: { background: ACTIVE, color: 'var(--dsw-alias-label-primary, #e6edf3)' },
+      // ----- split view: result list + IDEA-style preview pane -----------
+      splitRow: { display: 'flex', flex: '1 1 auto', minHeight: '0', gap: '0' },
+      resultsCol: { display: 'flex', flexDirection: 'column', flex: '1 1 58%', minWidth: '0' },
+      previewCol: {
+        display: 'flex', flexDirection: 'column', flex: '1 1 42%', minWidth: '0',
+        borderLeft: `1px solid ${BORDER}`, background: 'var(--dsw-alias-bg-layer-1, transparent)',
+      },
+      previewPane: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: '0' },
+      previewHeader: {
+        display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto',
+        padding: '6px 8px 4px', borderBottom: `1px solid ${BORDER}`,
+      },
+      previewFile: {
+        fontFamily: MONO, fontSize: '11px', color: 'var(--dsw-alias-label-secondary, #9aa4b2)',
+        whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+      },
+      previewBody: {
+        flex: '1 1 auto', minHeight: '0', overflow: 'auto', padding: '4px 0 8px',
+        fontFamily: MONO, fontSize: '11.5px', lineHeight: '18px',
+      },
+      previewLine: { display: 'flex', alignItems: 'baseline', gap: '8px', padding: '0 8px', whiteSpace: 'pre' },
+      previewLineHit: {
+        background: 'rgba(56, 139, 253, 0.16)',
+        boxShadow: 'inset 2px 0 0 var(--dsw-alias-state-business-primary, #388bfd)',
+      },
+      previewNumber: {
+        flex: '0 0 34px', textAlign: 'right', color: LABEL_3,
+        fontVariantNumeric: 'tabular-nums', userSelect: 'none',
+      },
+      previewText: { flex: '1 1 auto', color: 'var(--dsw-alias-label-primary, #e6edf3)', overflow: 'hidden', textOverflow: 'ellipsis' },
+      previewEmpty: {
+        display: 'flex', flex: '1 1 auto', alignItems: 'center', justifyContent: 'center',
+        padding: '16px', textAlign: 'center', color: LABEL_3, fontSize: '11.5px',
+      },
+      // ----- kind filters + pagination -----------------------------------
+      kindBar: { display: 'flex', alignItems: 'center', gap: '4px', flex: '0 0 auto', padding: '0 10px 6px' },
+      kindChip: {
+        fontSize: '11px', padding: '1px 7px', borderRadius: '999px', cursor: 'pointer',
+        color: LABEL_2, background: 'transparent', border: `1px solid ${BORDER}`,
+      },
+      kindChipActive: {
+        color: 'var(--dsw-alias-label-primary, #e6edf3)',
+        background: 'var(--dsw-alias-state-business-primary, #388bfd)',
+        borderColor: 'transparent',
+      },
+      pager: {
+        display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto',
+        padding: '4px 10px 6px', borderTop: `1px solid ${BORDER}`,
+      },
+      pagerButton: {
+        minWidth: '20px', height: '20px', padding: '0 6px', borderRadius: '4px', cursor: 'pointer',
+        color: LABEL_2, background: 'transparent', border: `1px solid ${BORDER}`, fontSize: '13px', lineHeight: '1',
+      },
+      pagerText: { fontSize: '11px', color: LABEL_2, whiteSpace: 'nowrap' },
+      pageSelect: {
+        height: '20px', fontSize: '11px', borderRadius: '4px', padding: '0 2px',
+        color: LABEL_2, background: 'transparent', border: `1px solid ${BORDER}`,
+      },
+      rowOpen: {
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        width: '18px', height: '18px', flex: '0 0 auto', borderRadius: '4px', cursor: 'pointer',
+        color: LABEL_3, opacity: '0.85',
+      },
+      // ----- change tree: directories and modules -------------------------
+      dirRow: {
+        display: 'flex', alignItems: 'center', gap: '5px', width: '100%', minHeight: '22px',
+        padding: '0 8px', background: 'transparent', border: 'none', cursor: 'pointer',
+        color: 'var(--dsw-alias-label-primary, #e6edf3)', fontSize: '11.5px', textAlign: 'left',
+      },
+      moduleRow: {
+        display: 'flex', alignItems: 'center', gap: '5px', width: '100%', minHeight: '24px',
+        margin: '2px 0', padding: '0 8px', cursor: 'pointer', textAlign: 'left',
+        background: LAYER_2, border: `1px solid ${BORDER}`, borderRadius: '5px',
+        color: 'var(--dsw-alias-label-primary, #e6edf3)', fontSize: '11.5px', fontWeight: '600',
+      },
+      chevron: { flex: '0 0 10px', color: LABEL_3, fontSize: '9px', lineHeight: '1' },
+      envCard: {
+        flex: '0 0 auto', margin: '0 10px 6px', padding: '6px 8px', borderRadius: '6px',
+        background: LAYER_2, border: `1px solid ${BORDER}`, display: 'flex', flexDirection: 'column', gap: '4px',
+      },
+      envHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+      envTitle: { fontSize: '11px', fontWeight: '600', color: LABEL_2, letterSpacing: '0.2px' },
+      envClose: {
+        border: 'none', background: 'transparent', color: LABEL_3, cursor: 'pointer',
+        fontSize: '11px', lineHeight: '1', padding: '2px 4px', borderRadius: '3px',
+      },
+      envRow: { display: 'flex', alignItems: 'flex-start', gap: '6px' },
+      envDot: { flex: '0 0 auto', width: '6px', height: '6px', borderRadius: '50%', marginTop: '5px' },
+      envText: { flex: '1 1 auto', fontSize: '11px', lineHeight: '1.5', color: LABEL_2, wordBreak: 'break-word' },
+      envFix: { fontFamily: MONO, fontSize: '10.5px', color: LABEL_3 },
+      dirName: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      moduleName: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      toolRow: {
+        display: 'flex', alignItems: 'center', gap: '4px', flex: '0 0 auto', padding: '0 10px 6px',
+      },
+      toolButton: {
+        height: '20px', padding: '0 7px', borderRadius: '4px', cursor: 'pointer', fontSize: '11px',
+        color: LABEL_2, background: 'transparent', border: `1px solid ${BORDER}`, whiteSpace: 'nowrap',
+      },
+      classChip: {
+        flex: '0 0 auto',
+        fontFamily: MONO,
+        fontSize: '11.5px',
+        fontWeight: '600',
+        color: 'var(--dsw-alias-label-primary, #e6edf3)',
+        background: 'var(--dsw-alias-bg-layer-2, rgba(255,255,255,0.04))',
+        border: `1px solid ${BORDER}`,
+        borderRadius: '5px',
+        padding: '1px 6px',
+        cursor: 'context-menu',
+        userSelect: 'none',
+      },
+      menu: {
+        position: 'fixed',
+        zIndex: '60',
+        minWidth: '180px',
+        padding: '4px',
+        borderRadius: '8px',
+        border: `1px solid ${BORDER}`,
+        background: 'var(--dsw-alias-bg-layer-1, #161b22)',
+        boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
+      },
+      menuItem: {
+        display: 'block',
+        width: '100%',
+        textAlign: 'left',
+        border: 'none',
+        background: 'transparent',
+        color: LABEL,
+        fontSize: '12px',
+        padding: '6px 10px',
+        borderRadius: '5px',
+        cursor: 'pointer',
+      },
+      toast: {
+        position: 'fixed',
+        bottom: '18px',
+        left: '50%',
+        transform: 'translateX(-50%)',
+        zIndex: '70',
+        padding: '5px 12px',
+        borderRadius: '999px',
+        fontSize: '11.5px',
+        color: LABEL,
+        background: 'var(--dsw-alias-bg-layer-1, #161b22)',
+        border: `1px solid ${BORDER}`,
+        boxShadow: '0 6px 16px rgba(0, 0, 0, 0.35)',
+      },
+      fileHeader: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '6px 10px',
+        borderBottom: `1px solid ${BORDER}`,
+        flex: '0 0 auto',
+      },
+      footer: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '6px 12px',
+        borderTop: `1px solid ${BORDER}`,
+        fontSize: '11px',
+        color: LABEL_3,
+        flex: '0 0 auto',
+      },
+      dot: { flex: '0 0 auto', width: '6px', height: '6px', borderRadius: '999px' },
+    }
+
+    /**
+     * One label per porcelain v2 change letter, in the IDEA vocabulary.
+     * @param {string} change - the letter git printed, e.g. `M`.
+     * @param {(key: string) => string} translate - bound locale lookup.
+     */
+    function describe(change, translate) {
+      const letter = String(change || '').trim().charAt(0)
+      const key = `change_${letter}`
+      const label = translate(key)
+      return label === key ? change : label
+    }
+
+    /** Tone-colored pill shared by the git cards, the file header and results. */
+    function tonePill(tone, text, title) {
+      const colors = TONES[tone] ?? TONES.muted
+      return h('span', {
+        style: { ...styles.pill, color: colors.fg, background: colors.bg, borderColor: colors.border },
+        title,
+      }, text)
+    }
+
+    /** `file:line` of a declaration row. */
+    function locationOf(entry) {
+      return `${entry.file}:${entry.line}`
+    }
+
+    /** Fill the `{name}` slots of a locale template. */
+    function fill(text, values) {
+      let out = String(text)
+      for (const [key, value] of Object.entries(values)) out = out.split(`{${key}}`).join(String(value))
+      return out
+    }
+
+    /**
+     * IDEA's preview pane: the source of the highlighted hit, cropped around its
+     * declaration, so the result list does not have to leave the sidebar.
+     */
+    function PreviewPane(props) {
+      const t = props.t
+      const preview = props.preview
+      if (preview === null || preview.data === undefined) {
+        return h('div', { style: styles.previewEmpty }, props.busy === true ? t('loadingPreview') : t('previewHint'))
+      }
+      const data = preview.data
+      const entry = preview.entry
+      const parts = splitPath(entry.file)
+      const declared = data.line ?? entry.line
+      return h(React.Fragment, null,
+        h('div', { style: styles.previewHeader },
+          fileTypeTile(parts.name),
+          h('span', { style: styles.previewFile, title: locationOf(entry) }, `${parts.name}:${declared}`),
+          h('span', { style: { flex: '1 1 auto' } }),
+          h('button', {
+            type: 'button',
+            style: styles.iconButton,
+            title: t('openInTab'),
+            'aria-label': t('openInTab'),
+            onClick: () => { props.onOpen(entry) },
+          }, h(Icon, { name: 'arrow', size: 11 })),
+        ),
+        h('div', { style: styles.previewBody },
+          ...(data.lines ?? []).map((line) => h('div', {
+            key: line.number,
+            style: { ...styles.previewLine, ...(line.number === declared ? styles.previewLineHit : null) },
+          },
+            h('span', { style: styles.previewNumber }, String(line.number)),
+            h('span', { style: styles.previewText }, line.text === '' ? ' ' : line.text),
+          )),
+        ),
+      )
+    }
+
+    /** The panel body registered for the `idea-search` tab kind. */
+    function IdeaPanel(props) {
+      const t = props && typeof props.t === 'function' ? props.t : (key) => key
+      const sessionId = props && props.sessionId
+      const [view, setView] = React.useState('search')
+      const [root, setRoot] = React.useState('')
+      const [connected, setConnected] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [nonce, setNonce] = React.useState(0)
+      const { menu, open, close } = useContextMenu()
+      const { toast, show } = useToast()
+      /** Result of `/env/check`: what this install is missing, if anything. */
+      const [env, setEnv] = React.useState(null)
+      const [envHidden, setEnvHidden] = React.useState(false)
+
+      /** Copy one hit's name or path from the result list's right-click menu. */
+      function copyEntry(text, label) {
+        if (typeof text !== 'string' || text === '') return
+        void copyText(text).then((copied) => { show(copied ? `${label} ✓` : `${label} ✗`) })
+      }
+
+      // Class search state.
+      const [query, setQuery] = React.useState('')
+      const [searching, setSearching] = React.useState(false)
+      const [index, setIndex] = React.useState(null)
+      const [results, setResults] = React.useState([])
+      const [active, setActive] = React.useState(0)
+      /** '', 'class', 'interface', 'enum' or 'annotation'. */
+      const [kindFilter, setKindFilter] = React.useState('')
+      /** Zero-based page and page size for the result list. */
+      const [page, setPage] = React.useState(0)
+      const [pageSize, setPageSize] = React.useState(DEFAULT_PAGE_SIZE)
+      /** Matching declarations across all pages, not just this one. */
+      const [total, setTotal] = React.useState(0)
+      /** Matches that the current kind filter hides, used for the "widen" hint. */
+      const [otherKinds, setOtherKinds] = React.useState(0)
+      /** Right-hand preview of the highlighted row. */
+      const [preview, setPreview] = React.useState(null)
+      const [previewBusy, setPreviewBusy] = React.useState(false)
+
+      // "Go to File" state: the same paging shape as the class search.
+      const [fileQuery, setFileQuery] = React.useState('')
+      const [filePage, setFilePage] = React.useState(0)
+      const [filePageSize, setFilePageSize] = React.useState(DEFAULT_PAGE_SIZE)
+      const [fileTotal, setFileTotal] = React.useState(0)
+      const [fileResults, setFileResults] = React.useState([])
+      const [fileActive, setFileActive] = React.useState(0)
+      const [filePreview, setFilePreview] = React.useState(null)
+      const [filePreviewBusy, setFilePreviewBusy] = React.useState(false)
+      const [fileTruncated, setFileTruncated] = React.useState(false)
+
+      // Git state.
+      const [repo, setRepo] = React.useState(null)
+      const [selected, setSelected] = React.useState('')
+      /** Extra line for the diff card when there is nothing to diff (untracked). */
+      const [diffNote, setDiffNote] = React.useState('')
+      /** `list` keeps every change flat; `dir` / `module` build the IDEA tree. */
+      const [gitMode, setGitMode] = React.useState('list')
+      const [collapsed, setCollapsed] = React.useState(new Set())
+      const [modules, setModules] = React.useState([])
+      const [diff, setDiff] = React.useState('')
+      const [diffBusy, setDiffBusy] = React.useState(false)
+
+      const ask = React.useMemo(() => ({ root, sessionId }), [root, sessionId])
+      const inputRef = React.useRef(null)
+
+      // A Ctrl+Shift+N request opens the search view and focuses the box once painted.
+      React.useEffect(() => {
+        const listener = () => {
+          setView('search')
+          setTimeout(() => { inputRef.current?.focus?.() }, 0)
+        }
+        focusRequests.listeners.add(listener)
+        return () => { focusRequests.listeners.delete(listener) }
+      }, [])
+
+      React.useEffect(() => {
+        let alive = true
+        post('/health')
+          .then((data) => { if (alive) setConnected(data) })
+          .catch((cause) => {
+            if (!alive) return
+            setConnected(false)
+            setError(String(cause.message || cause))
+          })
+        return () => { alive = false }
+      }, [])
+
+      // Ask the host what this install is missing. It runs once per panel mount,
+      // and the answer is only surfaced when something is actually wrong.
+      React.useEffect(() => {
+        let alive = true
+        post('/env/check')
+          .then((data) => { if (alive) setEnv(data) })
+          .catch(() => { /* the health row already reports an unreachable host */ })
+        return () => { alive = false }
+      }, [])
+
+      async function loadGit() {
+        setBusy(true)
+        setError('')
+        setDiff('')
+        setSelected('')
+        try {
+          const next = await post('/git/status', ask)
+          setRepo(next)
+          if (next.isRepo === true) {
+            try {
+              const found = await post('/git/modules', ask)
+              setModules(Array.isArray(found.modules) ? found.modules : [])
+            } catch {
+              setModules([])
+            }
+          } else {
+            setModules([])
+          }
+        } catch (cause) {
+          setError(String(cause.message || cause))
+          setRepo(null)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      async function loadDiff(change) {
+        setSelected(change.path)
+        setDiff('')
+        setDiffNote('')
+        setError('')
+        setDiffBusy(true)
+        try {
+          const data = await post('/git/diff', { ...ask, path: change.path, staged: change.staged })
+          setDiff(data.diff || '')
+          // Untracked files have nothing to diff against; say so instead of an
+          // empty card, and point at the double-click that opens them.
+          if (change.untracked === true) setDiffNote(t('untrackedNoDiff'))
+        } catch (cause) {
+          setError(String(cause.message || cause))
+        } finally {
+          setDiffBusy(false)
+        }
+      }
+
+      React.useEffect(() => {
+        void loadGit()
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [sessionId])
+
+      // Debounced search; a stale index keeps answering while the host
+      // reconciles in the background, so the list is refreshed when that lands.
+      React.useEffect(() => {
+        if (view !== 'search') return undefined
+        if (query.trim() === '') {
+          setResults([])
+          setIndex(null)
+          return undefined
+        }
+        let alive = true
+        let timer
+        const run = async () => {
+          setSearching(true)
+          setError('')
+          try {
+            const data = await post('/index/search', {
+              ...ask,
+              query,
+              offset: page * pageSize,
+              limit: pageSize,
+              kinds: kindFilter === '' ? undefined : [kindFilter],
+            })
+            if (!alive) return
+            setIndex(data)
+            if (data.state === 'ready') {
+              setResults(data.results ?? [])
+              setTotal(data.total ?? 0)
+              setActive(0)
+              // An empty filtered page is usually "the type filter is too narrow",
+              // so count the unfiltered matches and offer to widen it.
+              if (data.total === 0 && kindFilter !== '') {
+                try {
+                  const wide = await post('/index/search', { ...ask, query, offset: 0, limit: 1 })
+                  if (alive) setOtherKinds(Number(wide.total ?? 0))
+                } catch {
+                  if (alive) setOtherKinds(0)
+                }
+              } else if (alive) {
+                setOtherKinds(0)
+              }
+              if (data.rebuilding === true) timer = setTimeout(() => { void run() }, BUILD_POLL_MS)
+            } else {
+              setResults([])
+              setTotal(0)
+              timer = setTimeout(() => { void run() }, BUILD_POLL_MS)
+            }
+          } catch (cause) {
+            if (alive) setError(String(cause.message || cause))
+          } finally {
+            if (alive) setSearching(false)
+          }
+        }
+        timer = setTimeout(() => { void run() }, DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [query, view, root, sessionId, nonce, kindFilter, page, pageSize])
+
+      // IDEA preview: the highlighted row shows its declaration in place, so the
+      // result list keeps the whole width of its half.
+      React.useEffect(() => {
+        if (view !== 'search') return undefined
+        const entry = results[active]
+        if (entry === undefined) {
+          setPreview(null)
+          return undefined
+        }
+        let alive = true
+        setPreviewBusy(true)
+        const timer = setTimeout(() => {
+          post('/index/preview', { ...ask, file: entry.file, line: entry.line })
+            .then((data) => { if (alive) setPreview({ entry, data }) })
+            .catch(() => { if (alive) setPreview(null) })
+            .finally(() => { if (alive) setPreviewBusy(false) })
+        }, PREVIEW_DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [active, results, view, root, sessionId])
+
+      // "Go to File" asks the walk, so it answers even before a language index
+      // exists, and it pages the same way the class search does.
+      React.useEffect(() => {
+        if (view !== 'files') return undefined
+        let alive = true
+        let timer
+        const run = async () => {
+          setSearching(true)
+          setError('')
+          try {
+            const data = await post('/index/files', {
+              ...ask,
+              query: fileQuery,
+              offset: filePage * filePageSize,
+              limit: filePageSize,
+            })
+            if (!alive) return
+            setFileResults(data.results ?? [])
+            setFileTotal(data.total ?? 0)
+            setFileTruncated(data.truncated === true)
+            setFileActive(0)
+          } catch (cause) {
+            if (alive) setError(String(cause.message || cause))
+          } finally {
+            if (alive) setSearching(false)
+          }
+        }
+        timer = setTimeout(() => { void run() }, DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [fileQuery, view, root, sessionId, nonce, filePage, filePageSize])
+
+      React.useEffect(() => {
+        if (view !== 'files') return undefined
+        const hit = fileResults[fileActive]
+        if (hit === undefined) {
+          setFilePreview(null)
+          return undefined
+        }
+        let alive = true
+        setFilePreviewBusy(true)
+        const timer = setTimeout(() => {
+          post('/index/preview', { ...ask, file: hit.file, line: 1 })
+            .then((data) => { if (alive) setFilePreview({ entry: { file: hit.file, line: 1, name: splitPath(hit.file).name }, data }) })
+            .catch(() => { if (alive) setFilePreview(null) })
+            .finally(() => { if (alive) setFilePreviewBusy(false) })
+        }, PREVIEW_DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [fileActive, fileResults, view, root, sessionId])
+
+      // IDEA behaviour: the root is announced as soon as the panel opens, so a
+      // cold index builds in the background even before the first keystroke.
+      React.useEffect(() => {
+        let alive = true
+        post('/index/start', { root, sessionId })
+          .then((data) => { if (alive) setIndex((previous) => ({ ...(previous ?? data), ...data })) })
+          .catch(() => {})
+        return () => { alive = false }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [root, sessionId])
+
+      /**
+       * Open one hit as its own sidebar tab: the tab carries the workspace and
+       * the declaration position, its body fetches the file, its title seat
+       * shows `Name.java:42`.
+       */
+      function openEntry(entry) {
+        if (entry === undefined) return
+        const right = hostContext?.sidebarRight
+        if (right === undefined) {
+          setError('the sidebar is not available')
+          return
+        }
+        const payload = {
+          root: root === '' ? '' : root,
+          sessionId,
+          file: entry.file,
+          line: entry.line,
+          className: entry.name,
+          fqcn: entry.fqcn,
+          kind: entry.kind,
+        }
+        const token = rememberFile(payload)
+        right.openTab(FILE_KIND, { params: { ...payload, token } })
+      }
+
+      function onSearchKey(event) {
+        if (event.key === 'ArrowDown' && results.length > 0) {
+          event.preventDefault()
+          setActive((current) => Math.min(current + 1, results.length - 1))
+        } else if (event.key === 'ArrowUp' && results.length > 0) {
+          event.preventDefault()
+          setActive((current) => Math.max(current - 1, 0))
+        } else if (event.key === 'Enter') {
+          event.preventDefault()
+          openEntry(results[active])
+        }
+      }
+
+      /** A new query starts from the first page, like IDEA's search box. */
+      function changeQuery(text) {
+        setQuery(text)
+        setPage(0)
+      }
+
+      function chooseKind(kind) {
+        setKindFilter(kind)
+        setPage(0)
+      }
+
+      function choosePageSize(size) {
+        setPageSize(size)
+        setPage(0)
+      }
+
+      function changeFileQuery(text) {
+        setFileQuery(text)
+        setFilePage(0)
+      }
+
+      function chooseFilePageSize(size) {
+        setFilePageSize(size)
+        setFilePage(0)
+      }
+
+      function openFileHit(hit) {
+        if (hit === undefined) return
+        const right = hostContext?.sidebarRight
+        if (right === undefined) return
+        const payload = { root, sessionId, file: hit.file, line: 1, className: '', fqcn: '', kind: '' }
+        const token = rememberFile(payload)
+        right.openTab(FILE_KIND, { params: { ...payload, token } })
+      }
+
+      function onFileKey(event) {
+        if (event.key === 'ArrowDown' && fileResults.length > 0) {
+          event.preventDefault()
+          setFileActive((current) => Math.min(current + 1, fileResults.length - 1))
+        } else if (event.key === 'ArrowUp' && fileResults.length > 0) {
+          event.preventDefault()
+          setFileActive((current) => Math.max(current - 1, 0))
+        } else if (event.key === 'Enter') {
+          event.preventDefault()
+          openFileHit(fileResults[fileActive])
+        }
+      }
+
+      /**
+       * Git changes are not (necessarily) Java, and a change may be untracked
+       * with an empty diff: open it as a read-only code tab straight away.
+       */
+      function openChangedFile(change) {
+        const right = hostContext?.sidebarRight
+        if (right === undefined) return
+        const base = repo !== null && typeof repo.repo === 'string' && repo.repo !== '' ? repo.repo : root
+        const payload = { root: base, sessionId, file: change.path, line: 1, className: '', fqcn: '', kind: '' }
+        const token = rememberFile(payload)
+        right.openTab(FILE_KIND, { params: { ...payload, token } })
+      }
+
+      /** Refresh means "re-read Git" on the Git view and "re-run the query" here. */
+      function refresh() {
+        if (view === 'git') {
+          void loadGit()
+          return
+        }
+        setNonce((current) => current + 1)
+      }
+
+      function segmentButton(active, label, onClick) {
+        return h('button', {
+          type: 'button',
+          style: { ...styles.segment, ...(active ? styles.segmentActive : null) },
+          onClick,
+          'aria-pressed': active === true,
+        }, label)
+      }
+
+      const headerBar = h('div', { style: styles.header },
+        h('div', { style: styles.segmented },
+          segmentButton(view === 'files', t('filesTab'), () => setView('files')),
+          segmentButton(view === 'search', t('searchTab'), () => setView('search')),
+          segmentButton(view === 'git',
+            t('gitTab'),
+            () => setView('git')),
+          repo !== null && repo.isRepo && view === 'git' && repo.changes.length > 0
+            ? h('span', { style: styles.count }, String(repo.changes.length))
+            : null,
+        ),
+      )
+
+      const inputRow = (view === 'search' || view === 'files')
+        ? h('div', { style: styles.inputRow },
+            h('div', { style: styles.inputShell },
+              h(Icon, { name: 'search', size: 13 }),
+              h('input', {
+                style: styles.input,
+                placeholder: view === 'files' ? t('filePlaceholder') : t('searchPlaceholder'),
+                value: view === 'files' ? fileQuery : query,
+                spellCheck: false,
+                ref: inputRef,
+                'aria-label': view === 'files' ? t('filePlaceholder') : t('searchPlaceholder'),
+                onChange: (event) => {
+                  if (view === 'files') changeFileQuery(event.target.value)
+                  else changeQuery(event.target.value)
+                },
+                onKeyDown: view === 'files' ? onFileKey : onSearchKey,
+              }),
+              (view === 'files' ? fileQuery : query).length > 0
+                ? h('button', {
+                    type: 'button',
+                    style: { ...styles.iconButton, width: '20px', height: '20px', color: LABEL_3 },
+                    title: t('clear'),
+                    'aria-label': t('clear'),
+                    onClick: () => {
+                      if (view === 'files') changeFileQuery('')
+                      else changeQuery('')
+                      inputRef.current?.focus?.()
+                    },
+                  }, h(Icon, { name: 'close', size: 12 }))
+                : null,
+            ),
+          )
+        : h('div', { style: styles.inputRow },
+            h('div', { style: styles.inputShell },
+              h(Icon, { name: 'folder', size: 13 }),
+              h('input', {
+                style: styles.input,
+                placeholder: t('repoPathHint'),
+                value: root,
+                spellCheck: false,
+                'aria-label': t('repoPath'),
+                onChange: (event) => setRoot(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    void loadGit()
+                  }
+                },
+              }),
+            ),
+          )
+
+      const indexLine = index === null
+        ? ''
+        : index.state === 'building'
+          ? t('indexBuilding').replace('{progress}', String(index.progress ?? 0)).replace('{files}', String(index.files ?? '?'))
+          : t('indexReady')
+              .replace('{total}', String(index.total ?? 0))
+              .replace('{files}', String(index.files ?? 0))
+              .replace('{failed}', String(index.failed ?? 0))
+              .replace('{ms}', String(index.ms ?? 0))
+
+      const progressBar = index !== null && index.state === 'building'
+        ? h('div', { style: styles.progressTrack },
+            h('div', { style: { ...styles.progressFill, width: `${Math.max(4, Math.min(100, index.progress ?? 0))}%` } }))
+        : null
+
+      // ----- search view -------------------------------------------------
+      // IDEA behaviour: one click selects and previews on the right, Enter or a
+      // double-click opens the hit in its own code tab.
+      const resultRows = results.map((entry, at) => {
+        const tone = kindTone(entry.kind)
+        const colors = TONES[tone]
+        const parts = splitPath(entry.file)
+        const container = containerOf(entry)
+        return h('button', {
+          key: `${entry.file}:${entry.line}:${entry.fqcn}`,
+          type: 'button',
+          style: { ...styles.row, ...(at === active ? styles.rowActive : null) },
+          onClick: () => { setActive(at) },
+          onDoubleClick: () => { setActive(at); openEntry(entry) },
+          title: locationOf(entry),
+          onContextMenu: (event) => {
+            open(event, [
+              menuItem(t('openInTab'), () => { openEntry(entry) }),
+              menuItem(t('copyClass'), () => { copyEntry(entry.name, t('copyClass')) }),
+              menuItem(t('copyFqcn'), () => { copyEntry(entry.fqcn, t('copyFqcn')) }),
+              menuItem(t('copyPath'), () => { copyEntry(entry.file, t('copyPath')) }),
+            ])
+          },
+        },
+          h('span', { style: { ...styles.badge, color: colors.fg, background: colors.bg, borderColor: colors.border } }, kindLetter(entry.kind)),
+          h('span', { style: styles.fileText },
+            h('span', { style: styles.fileName }, entry.name),
+            h('span', { style: styles.fileDir }, container === '' ? parts.dir : container),
+          ),
+          h('span', { style: { ...styles.fileDir, flex: '0 0 auto', maxWidth: '34%' } }, `${parts.dir}${parts.name}:${entry.line}`),
+        )
+      })
+
+      const searchEmpty = query.trim() === ''
+        ? h('div', { style: styles.centered },
+            h('span', { style: { color: LABEL_3, opacity: '0.9' } }, h(Icon, { name: 'search', size: 22 })),
+            h('span', { style: styles.centeredTitle }, t('emptySearchTitle')),
+            h('span', { style: styles.centeredText }, t('searchHint')),
+          )
+        : h('div', { style: styles.hint }, searching ? t('searching') : t('noResults'))
+
+      const truncatedHint = index !== null && index.truncated === true
+        ? h('div', { style: styles.hint },
+            h(Icon, { name: 'alert', size: 12 }),
+            h('span', { style: { marginLeft: 4 } }, fill(t('truncatedHint'), { n: index.files ?? '', total: index.totalFiles ?? '' })),
+          )
+        : null
+
+      // The filter hides every match, but wider matches exist: say so instead of
+      // leaving an empty list that reads like "no such class".
+      const widenedHint = kindFilter !== '' && total === 0 && otherKinds > 0
+        ? h('div', { style: { ...styles.hint, alignItems: 'center' } },
+            h('span', null, fill(t('otherKinds'), { n: otherKinds })),
+            h('button', {
+              type: 'button',
+              style: { ...styles.ghostButton, marginLeft: 8, padding: '2px 8px' },
+              onClick: () => chooseKind(''),
+            }, t('showAllKinds')),
+          )
+        : null
+
+      // "ready but reconciling": results are from the last build, the host is
+      // already re-parsing what changed, and the next poll picks it up.
+      const rebuildingHint = index !== null && index.rebuilding === true
+        ? h('div', { style: styles.hint },
+            h(Icon, { name: 'refresh', size: 11 }),
+            h('span', { style: { marginLeft: 4 } }, t('rebuilding')),
+          )
+        : null
+
+      const kindBar = h('div', { style: styles.kindBar },
+        h('button', {
+          type: 'button',
+          style: { ...styles.kindChip, ...(kindFilter === '' ? styles.kindChipActive : null) },
+          onClick: () => chooseKind(''),
+          'aria-pressed': kindFilter === '',
+        }, t('filterAll')),
+        ...KIND_FILTERS.map((kind) => h('button', {
+          type: 'button',
+          key: kind,
+          style: { ...styles.kindChip, ...(kindFilter === kind ? styles.kindChipActive : null) },
+          onClick: () => chooseKind(kindFilter === kind ? '' : kind),
+          'aria-pressed': kindFilter === kind,
+        }, t(`filter_${kind}`))),
+      )
+
+      /** One pager for both lists: page, total and rows-per-page are per search. */
+      function pagerBar(at, pages, totalRows, onPage, size, onSize) {
+        if (totalRows === 0) return null
+        return h('div', { style: styles.pager },
+          h('button', {
+            type: 'button',
+            style: { ...styles.pagerButton, opacity: at === 0 ? '0.4' : '1' },
+            disabled: at === 0,
+            title: t('prevPage'),
+            'aria-label': t('prevPage'),
+            onClick: () => { onPage(Math.max(0, at - 1)) },
+          }, '‹'),
+          h('span', { style: styles.pagerText }, fill(t('pageInfo'), { page: at + 1, pages, total: totalRows })),
+          h('button', {
+            type: 'button',
+            style: { ...styles.pagerButton, opacity: at + 1 >= pages ? '0.4' : '1' },
+            disabled: at + 1 >= pages,
+            title: t('nextPage'),
+            'aria-label': t('nextPage'),
+            onClick: () => { onPage(Math.min(pages - 1, at + 1)) },
+          }, '›'),
+          h('span', { style: { flex: '1 1 auto' } }),
+          h('select', {
+            style: styles.pageSelect,
+            value: String(size),
+            title: t('pageSize'),
+            'aria-label': t('pageSize'),
+            onChange: (event) => { onSize(Number(event.target.value)) },
+          }, ...PAGE_SIZES.map((option) => h('option', { key: option, value: String(option) }, fill(t('pageSizeOption'), { n: option })))),
+        )
+      }
+
+      const pages = Math.max(1, Math.ceil(total / pageSize))
+      const pager = pagerBar(page, pages, total, setPage, pageSize, choosePageSize)
+
+      const resultsPane = results.length === 0
+        ? searchEmpty
+        : h('div', { style: styles.scroll },
+            h('div', { style: styles.list }, ...resultRows),
+          )
+
+      const buildSearchView = () => h(React.Fragment, null,
+        progressBar,
+        truncatedHint,
+        rebuildingHint,
+        indexLine === '' ? null : h('div', { style: { ...styles.hint, padding: '2px 12px 6px' } }, indexLine),
+        kindBar,
+        widenedHint,
+        h('div', { style: styles.splitRow },
+          h('div', { style: styles.resultsCol }, resultsPane),
+          h('div', { style: styles.previewCol },
+            PreviewPane({ t, preview, busy: previewBusy, onOpen: openEntry }),
+          ),
+        ),
+        pager,
+      )
+
+      // ----- "Go to File" view -------------------------------------------
+      const fileResultRows = fileResults.map((hit, at) => {
+        const parts = splitPath(hit.file)
+        return h('button', {
+          key: hit.file,
+          type: 'button',
+          style: { ...styles.row, ...(at === fileActive ? styles.rowActive : null) },
+          onClick: () => { setFileActive(at) },
+          onDoubleClick: () => { setFileActive(at); openFileHit(hit) },
+          title: hit.file,
+          onContextMenu: (event) => {
+            open(event, [
+              menuItem(t('openInTab'), () => { openFileHit(hit) }),
+              menuItem(t('copyPath'), () => { copyEntry(hit.file, t('copyPath')) }),
+            ])
+          },
+        },
+          fileTypeTile(parts.name),
+          h('span', { style: styles.fileText },
+            h('span', { style: styles.fileName }, parts.name),
+            parts.dir === '' ? null : h('span', { style: styles.fileDir }, parts.dir),
+          ),
+        )
+      })
+
+      const filesEmpty = fileQuery.trim() === ''
+        ? h('div', { style: styles.centered },
+            h('span', { style: { color: LABEL_3, opacity: '0.9' } }, h(Icon, { name: 'file', size: 22 })),
+            h('span', { style: styles.centeredTitle }, t('emptyFileTitle')),
+            h('span', { style: styles.centeredText }, t('fileHint')),
+          )
+        : h('div', { style: styles.hint }, searching ? t('searching') : t('noFiles'))
+
+      const filePages = Math.max(1, Math.ceil(fileTotal / filePageSize))
+      const buildFilesView = () => h(React.Fragment, null,
+        fileTruncated
+          ? h('div', { style: styles.hint },
+              h(Icon, { name: 'alert', size: 12 }),
+              h('span', { style: { marginLeft: 4 } }, t('filesTruncatedHint')),
+            )
+          : null,
+        h('div', { style: styles.splitRow },
+          h('div', { style: styles.resultsCol },
+            fileResults.length === 0
+              ? filesEmpty
+              : h('div', { style: styles.scroll }, h('div', { style: styles.list }, ...fileResultRows)),
+          ),
+          h('div', { style: styles.previewCol },
+            PreviewPane({ t, preview: filePreview, busy: filePreviewBusy, onOpen: () => { openFileHit(fileResults[fileActive]) } }),
+          ),
+        ),
+        pagerBar(filePage, filePages, fileTotal, setFilePage, filePageSize, chooseFilePageSize),
+      )
+
+      // ----- git view ----------------------------------------------------
+      const groups = repo !== null && repo.isRepo
+        ? [
+            { key: 'staged', title: t('staged'), items: repo.changes.filter((change) => change.staged) },
+            { key: 'unstaged', title: t('unstaged'), items: repo.changes.filter((change) => !change.staged) },
+          ]
+        : []
+
+      const changeRow = (change, depth = 0) => {
+        const tone = changeTone(changeCode(change))
+        const colors = TONES[tone]
+        const parts = splitPath(change.path)
+        const active = selected === change.path
+        return h('button', {
+          key: `${change.path}:${change.staged}`,
+          type: 'button',
+          style: { ...styles.row, ...(active ? styles.rowActive : null), ...(depth > 0 ? { paddingLeft: 10 + depth * 12 } : null) },
+          onClick: () => { void loadDiff(change) },
+          title: `${describe(change.change, t)} · ${change.path}`,
+          onDoubleClick: () => { openChangedFile(change) },
+          onContextMenu: (event) => {
+            open(event, [
+              menuItem(t('openFile'), () => { openChangedFile(change) }),
+              menuItem(t('showDiff'), () => { void loadDiff(change) }),
+              menuItem(t('copyPath'), () => { copyEntry(change.path, t('copyPath')) }),
+            ])
+          },
+        },
+          fileTypeTile(parts.name),
+          h('span', { style: styles.fileText },
+            h('span', { style: styles.fileName }, parts.name),
+            parts.dir === '' ? null : h('span', { style: styles.fileDir }, parts.dir),
+          ),
+          h('span', { style: { ...styles.changeLetter, color: colors.fg } }, changeCode(change)),
+          change.staged
+            ? h('span', { style: { ...styles.stagedDot, background: 'var(--dsw-alias-state-success-primary, #3fb950)' }, title: t('staged') })
+            : null,
+          h('span', {
+            role: 'button',
+            tabIndex: 0,
+            style: styles.rowOpen,
+            title: t('openFile'),
+            'aria-label': t('openFile'),
+            onClick: (event) => { event.stopPropagation(); openChangedFile(change) },
+            onKeyDown: (event) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
+              event.stopPropagation()
+              openChangedFile(change)
+            },
+          }, h(Icon, { name: 'arrow', size: 11 })),
+        )
+      }
+
+      const diffRowsList = diffRows(diff)
+      const stats = diffStats(diffRowsList)
+
+      const diffCard = selected === ''
+        ? null
+        : h('div', { style: styles.diffCard },
+            h('div', { style: styles.cardHeader },
+              fileTypeTile(splitPath(selected).name),
+              h('span', { style: styles.cardTitle }, selected),
+              stats.added > 0 ? tonePill('success', `+${stats.added}`) : null,
+              stats.removed > 0 ? tonePill('error', `−${stats.removed}`) : null,
+            ),
+            diffBusy
+              ? h('div', { style: styles.hint }, t('loadingDiff'))
+              : diff === ''
+                ? h('div', { style: styles.hint }, diffNote === '' ? t('emptyDiff') : diffNote)
+                : h('div', { style: styles.diffBody },
+                    ...diffRowsList.map((row, at) => h('div', {
+                      key: at,
+                      style: { ...styles.diffLine, ...diffLineStyle(row.kind) },
+                    },
+                      h('span', { style: styles.diffGutter }, row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : ''),
+                      h('span', null, row.text),
+                    )),
+                  ),
+          )
+
+      const repoSummary = repo === null
+        ? h('div', { style: styles.hint }, busy ? t('loadingGit') : '')
+        : h('div', { style: styles.repoCard },
+            h('div', { style: styles.branchRow },
+              h('span', { style: { color: LABEL_3, display: 'inline-flex' } }, h(Icon, { name: 'branch', size: 13 })),
+              h('span', { style: styles.branchName }, repo.branch || 'HEAD'),
+              repo.upstream ? h('span', { style: styles.upstream }, `→ ${repo.upstream}`) : null,
+              h('span', { style: { flex: '1 1 auto' } }),
+              repo.ahead ? tonePill('brand', `↑${repo.ahead}`, `ahead ${repo.ahead}`) : null,
+              repo.behind ? tonePill('warn', `↓${repo.behind}`, `behind ${repo.behind}`) : null,
+            ),
+            repo.changes.length === 0
+              ? h('div', { style: styles.cleanRow },
+                  h('span', { style: { color: 'var(--dsw-alias-state-success-primary, #3fb950)', display: 'inline-flex' } }, h(Icon, { name: 'check', size: 13 })),
+                  t('clean'),
+                )
+              : h('div', { style: styles.cleanRow },
+                  h('span', null, t('changes').replace('{count}', String(repo.changes.length))),
+                ),
+          )
+
+      // IDEA style grouping: a directory tree inside each state group, and the
+      // same tree inside each Maven/Gradle module when "module" is selected.
+      function toggleNode(key) {
+        setCollapsed((previous) => {
+          const next = new Set(previous)
+          if (next.has(key)) next.delete(key)
+          else next.add(key)
+          return next
+        })
+      }
+
+      function countTree(node) {
+        let total = node.files.length
+        for (const child of node.dirs.values()) total += countTree(child)
+        return total
+      }
+
+      /**
+       * Collapse a directory chain that has no files and one child directory
+       * into a single row — IDEA's "compact middle packages". Without it a Java
+       * path eats the whole width before the class name appears.
+       */
+      function compactTree(node, name = '') {
+        let label = name
+        let current = node
+        while (current.files.length === 0 && current.dirs.size === 1) {
+          const only = [...current.dirs.entries()][0]
+          label = label === '' ? only[0] : `${label}/${only[0]}`
+          current = only[1]
+        }
+        const dirs = new Map()
+        for (const [childName, child] of current.dirs) dirs.set(childName, compactTree(child, childName))
+        return { name: label, files: current.files, dirs }
+      }
+
+      /**
+       * Compact every real directory, but never merge the tree root into its
+       * only child: the root row is not rendered, so its name must stay empty
+       * for the child to keep its own row.
+       */
+      function compactRoot(node) {
+        const dirs = new Map()
+        for (const [childName, child] of node.dirs) dirs.set(childName, compactTree(child, childName))
+        return { name: '', files: node.files, dirs }
+      }
+
+      function renderTree(node, depth, keyBase) {
+        const rows = []
+        for (const key of [...node.dirs.keys()].sort((left, right) => left.localeCompare(right))) {
+          const child = node.dirs.get(key)
+          const stateKey = keyBase === '' ? child.name : `${keyBase}|${child.name}`
+          const open = !collapsed.has(stateKey)
+          rows.push(h('button', {
+            key: `d:${stateKey}`,
+            type: 'button',
+            style: { ...styles.dirRow, paddingLeft: 8 + depth * 12 },
+            onClick: () => toggleNode(stateKey),
+            title: child.name,
+            'aria-expanded': open,
+          },
+            h('span', { style: styles.chevron }, open ? '▾' : '▸'),
+            h('span', { style: { color: LABEL_3, display: 'inline-flex' } }, h(Icon, { name: 'folder', size: 12 })),
+            h('span', { style: styles.dirName }, child.name),
+            h('span', { style: styles.sectionCount }, String(countTree(child))),
+          ))
+          if (open) rows.push(...renderTree(child, depth + 1, stateKey))
+        }
+        for (const change of node.files) rows.push(changeRow(change, depth))
+        return rows
+      }
+
+      /** Every fold state of one tree, so "collapse all" can close all of them. */
+      function collectTreeKeys(node, keyBase, out) {
+        for (const [key, child] of node.dirs) {
+          const stateKey = keyBase === '' ? child.name : `${keyBase}|${child.name}`
+          out.push(stateKey)
+          collectTreeKeys(child, stateKey, out)
+        }
+      }
+
+      // Longest module directory wins, so a nested module is not swallowed by
+      // the repository root entry.
+      const moduleOf = (path) => {
+        const sorted = [...modules].sort((left, right) => right.dir.length - left.dir.length)
+        for (const module of sorted) {
+          if (module.dir === '') return ''
+          if (path === module.dir || path.startsWith(`${module.dir}/`)) return module.dir
+        }
+        return ''
+      }
+
+      /** The trees behind one state group, under the grouping in effect. */
+      function treesOf(group) {
+        if (gitMode === 'module') {
+          const ordered = [...modules].sort((left, right) => (left.dir === '' ? -1 : right.dir === '' ? 1 : left.dir.localeCompare(right.dir)))
+          return ordered.flatMap((module) => {
+            const items = group.items.filter((change) => moduleOf(change.path) === module.dir)
+            if (items.length === 0) return []
+            return [{
+              key: `m:${module.dir}`,
+              label: module.dir === '' ? t('repoRoot') : module.name,
+              count: items.length,
+              module: true,
+              tree: compactRoot(buildChangeTree(items)),
+            }]
+          })
+        }
+        return [{ key: '', label: '', count: 0, module: false, tree: compactRoot(buildChangeTree(group.items)) }]
+      }
+
+      function groupRows(group) {
+        if (gitMode === 'list') return h('div', { style: styles.list }, ...group.items.map((change) => changeRow(change)))
+        const rows = []
+        for (const entry of treesOf(group)) {
+          if (entry.module) {
+            const open = !collapsed.has(entry.key)
+            rows.push(h('button', {
+              key: entry.key,
+              type: 'button',
+              style: { ...styles.moduleRow },
+              onClick: () => toggleNode(entry.key),
+              title: entry.label,
+              'aria-expanded': open,
+            },
+              h('span', { style: styles.chevron }, open ? '▾' : '▸'),
+              h('span', { style: styles.moduleName }, entry.label),
+              h('span', { style: styles.sectionCount }, String(entry.count)),
+            ))
+            if (open) rows.push(...renderTree(entry.tree, 1, entry.key))
+          } else {
+            rows.push(...renderTree(entry.tree, 0, ''))
+          }
+        }
+        return h('div', { style: styles.list }, ...rows)
+      }
+
+      /** Open or close every directory of every group at once. */
+      function toggleAll(collapse) {
+        if (!collapse) {
+          setCollapsed(new Set())
+          return
+        }
+        const keys = []
+        for (const group of groups) {
+          for (const entry of treesOf(group)) {
+            if (entry.module) keys.push(entry.key)
+            collectTreeKeys(entry.tree, entry.module ? entry.key : '', keys)
+          }
+        }
+        setCollapsed(new Set(keys))
+      }
+
+      const groupButton = (event) => {
+        open(event, [
+          menuItem(`${gitMode === 'list' ? '● ' : '   '}${t('viewList')}`, () => setGitMode('list')),
+          menuItem(`${gitMode === 'dir' ? '● ' : '   '}${t('viewDir')}`, () => setGitMode('dir')),
+          menuItem(`${gitMode === 'module' ? '● ' : '   '}${t('viewModule')}`, () => setGitMode('module')),
+        ])
+      }
+
+      const groupLabel = gitMode === 'list' ? t('viewList') : gitMode === 'dir' ? t('viewDir') : t('viewModule')
+
+      const gitTools = h('div', { style: styles.toolRow },
+        h('button', { type: 'button', style: styles.toolButton, onClick: groupButton, title: t('groupBy') },
+          `${t('groupBy')}: ${groupLabel} ▾`),
+        h('span', { style: { flex: '1 1 auto' } }),
+        gitMode === 'list'
+          ? null
+          : h(React.Fragment, null,
+              h('button', { type: 'button', style: styles.toolButton, onClick: () => { toggleAll(false) }, title: t('expandAll') }, t('expandAll')),
+              h('button', { type: 'button', style: styles.toolButton, onClick: () => { toggleAll(true) }, title: t('collapseAll') }, t('collapseAll')),
+            ),
+      )
+
+      const gitList = repo !== null && repo.isRepo
+        ? groups.every((group) => group.items.length === 0)
+          ? h('div', { style: styles.centered },
+              h('span', { style: { color: 'var(--dsw-alias-state-success-primary, #3fb950)', display: 'inline-flex' } }, h(Icon, { name: 'check', size: 22 })),
+              h('span', { style: styles.centeredTitle }, t('cleanTitle')),
+              h('span', { style: styles.centeredText }, t('cleanText')),
+            )
+          : h('div', { style: styles.scroll },
+              ...groups.filter((group) => group.items.length > 0).flatMap((group) => [
+                h('div', { key: `h:${group.key}`, style: styles.section },
+                  h('span', { style: styles.sectionTitle }, group.title),
+                  h('span', { style: styles.sectionCount }, String(group.items.length)),
+                ),
+                h('div', { key: `l:${group.key}` }, groupRows(group)),
+              ]),
+            )
+        : h('div', { style: styles.centered },
+            h('span', { style: { color: LABEL_3, display: 'inline-flex' } }, h(Icon, { name: 'folder', size: 22 })),
+            h('span', { style: styles.centeredTitle }, t('notRepoTitle')),
+            h('span', { style: styles.centeredText }, t('notRepoText')),
+          )
+
+      const buildGitView = () => h(React.Fragment, null,
+        repoSummary,
+        repo !== null && repo.isRepo ? gitTools : null,
+        gitList,
+        diffCard,
+      )
+
+      const footer = h('div', { style: styles.footer },
+        h('span', {
+          style: {
+            ...styles.dot,
+            background: connected === false
+              ? 'var(--dsw-alias-state-error-primary, #f85149)'
+              : connected === null
+                ? LABEL_3
+                : 'var(--dsw-alias-state-success-primary, #3fb950)',
+          },
+        }),
+        h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+          error !== ''
+            ? error
+            : view === 'git'
+              ? (root === '' ? t('usingSessionRoot') : root)
+              : connected === null
+                ? t('connecting')
+                : t('connected')),
+      )
+
+      // An install that is missing git, the parser or a host service should say so
+      // once, in the language of the UI, instead of looking broken later.
+      const envBanner = (() => {
+        if (env === null || envHidden) return null
+        const issues = Array.isArray(env.checks) ? env.checks.filter((check) => check.status !== 'ok') : []
+        if (issues.length === 0) return null
+        const rows = issues.map((check) => {
+          const text = fill(t(`env_${check.id}`), check.data || {})
+          const failed = check.status === 'fail'
+          return h('div', { key: check.id, style: styles.envRow },
+            h('span', {
+              style: {
+                ...styles.envDot,
+                background: failed ? 'var(--dsw-alias-state-error-primary, #f85149)' : 'var(--dsw-alias-state-warn-primary, #e3b341)',
+              },
+            }),
+            h('span', { style: styles.envText },
+              text,
+              check.fix === undefined
+                ? null
+                : h('span', { style: styles.envFix }, ` · ${t('envFix')} ${check.fix}`),
+            ),
+          )
+        })
+        return h('div', { style: styles.envCard, 'data-idea-env': '1' },
+          h('div', { style: styles.envHead },
+            h('span', { style: styles.envTitle }, t('envTitle')),
+            h('button', {
+              type: 'button',
+              style: styles.envClose,
+              title: t('envDismiss'),
+              onClick: () => { setEnvHidden(true) },
+            }, '✕'),
+          ),
+          rows,
+        )
+      })()
+
+      // A thrown slot render is swallowed by the framework, which would leave the
+      // pane blank. Catch it here instead and say what went wrong on screen.
+      const viewBody = (() => {
+        try {
+          return view === 'git' ? buildGitView() : view === 'files' ? buildFilesView() : buildSearchView()
+        } catch (failure) {
+          const message = String(failure && failure.message ? failure.message : failure)
+          report(`${view} view`, failure)
+          return h('div', { style: styles.centered },
+            h('span', { style: { color: 'var(--dsw-alias-state-error-primary, #f85149)', display: 'inline-flex' } }, h(Icon, { name: 'alert', size: 22 })),
+            h('span', { style: styles.centeredTitle }, t('viewFailed')),
+            h('span', { style: styles.centeredText }, message),
+          )
+        }
+      })()
+
+      return h('div', { style: styles.root },
+        headerBar,
+        envBanner,
+        inputRow,
+        viewBody,
+        footer,
+        ContextMenu({ menu, close }),
+        toast !== '' ? h('div', { style: styles.toast }, toast) : null,
+      )
+    }
+
+    /** The single-letter code of a porcelain change (`?` for untracked). */
+    function changeCode(change) {
+      const text = String(change.change || '')
+      if (change.untracked) return '?'
+      if (change.conflicted) return 'U'
+      return text.trim().charAt(0) || '?'
+    }
+
+    /** How many in-file matches the find bar will track before giving up. */
+    const FIND_MAX_MATCHES = 500
+
+    /**
+     * Every occurrence of `query` in `lines`, flattened into one navigable list:
+     * `[{ line, start, end }]`. Case-insensitive, like Ctrl+F.
+     * @param {Array<{ number: number, text: string }>} lines
+     * @param {string} query
+     */
+    function findHits(lines, query) {
+      const needle = query.toLowerCase()
+      if (needle === '' || !Array.isArray(lines)) return []
+      const hits = []
+      for (const row of lines) {
+        const hay = String(row.text ?? '')
+        const lower = hay.toLowerCase()
+        let at = lower.indexOf(needle)
+        while (at !== -1) {
+          hits.push({ line: row.number, start: at, end: at + needle.length })
+          if (hits.length >= FIND_MAX_MATCHES) return hits
+          at = lower.indexOf(needle, at + needle.length)
+        }
+      }
+      return hits
+    }
+
+    /** One line rendered with its matches wrapped in `mark`. */
+    function highlightLine(text, ranges, active) {
+      if (!Array.isArray(ranges) || ranges.length === 0) return text
+      const parts = []
+      let at = 0
+      for (const range of ranges) {
+        if (range.start > at) parts.push(text.slice(at, range.start))
+        const isActive = active !== null && active !== undefined && active.start === range.start
+        parts.push(h('mark', {
+          key: `${String(range.start)}-${String(range.end)}`,
+          style: isActive ? styles.findMarkActive : styles.findMark,
+        }, text.slice(range.start, range.end)))
+        at = range.end
+      }
+      if (at < text.length) parts.push(text.slice(at))
+      return parts
+    }
+
+    /**
+     * The `idea-file` tab body: one whole source file, read-only, scrolled to the
+     * declaration that opened it.
+     */
+    function FileView(props) {
+      const t = props && typeof props.t === 'function' ? props.t : (key) => key
+      // The tab record may not be committed on the very first render; a throw here
+      // would blank the whole pane, so fall back to the remembered target.
+      let info = null
+      try {
+        info = props && typeof props.useTabInfo === 'function' ? props.useTabInfo() : null
+      } catch (cause) {
+        report('file tab info', cause)
+      }
+      const navigation = info && info.tab && info.tab.navigation ? info.tab.navigation : null
+      const params = (navigation && navigation.params) || {}
+      const revision = navigation !== null ? navigation.revision : 0
+      const payload = filePayloadOf(params)
+      const file = payload !== null && typeof payload.file === 'string' ? payload.file : ''
+      const line = payload !== null && Number.isInteger(payload.line) ? payload.line : 0
+      const className = payload !== null && typeof payload.className === 'string' ? payload.className : ''
+      const fqcn = payload !== null && typeof payload.fqcn === 'string' ? payload.fqcn : ''
+      const [data, setData] = React.useState(null)
+      const [error, setError] = React.useState('')
+      const [loading, setLoading] = React.useState(false)
+      const [nonce, setNonce] = React.useState(0)
+      const hitRef = React.useRef(null)
+      const { menu, open, close } = useContextMenu()
+      const { toast, show } = useToast()
+      // In-file find (Ctrl+F), IDEA style: every match highlighted, the active
+      // one stronger, matching line numbers marked in the gutter.
+      const [findOpen, setFindOpen] = React.useState(false)
+      const [findQuery, setFindQuery] = React.useState('')
+      const [activeIndex, setActiveIndex] = React.useState(0)
+      const findRef = React.useRef(null)
+      const activeRowRef = React.useRef(null)
+      const infoRef = React.useRef(info)
+      infoRef.current = info
+      const hits = React.useMemo(
+        () => (data === null ? [] : findHits(data.lines, findQuery)),
+        [data, findQuery],
+      )
+      const hitsByLine = React.useMemo(() => {
+        const map = new Map()
+        for (const hit of hits) {
+          const list = map.get(hit.line)
+          if (list === undefined) map.set(hit.line, [hit])
+          else list.push(hit)
+        }
+        return map
+      }, [hits])
+      const activeHit = hits.length === 0 ? null : hits[Math.min(activeIndex, hits.length - 1)]
+      const activeRow = activeHit === null ? -1 : activeHit.line
+
+      // Ctrl+F opens the find bar, Escape closes it, Enter walks the matches.
+      React.useEffect(() => {
+        if (data === null) return undefined
+        function onKeyDown(event) {
+          const current = infoRef.current
+          const visible = current === null || current.tab === undefined || current.tab.visible !== false
+          if (!visible) return
+          const key = event.key
+          if ((event.ctrlKey || event.metaKey) && (key === 'f' || key === 'F')) {
+            event.preventDefault()
+            event.stopPropagation()
+            setFindOpen(true)
+            setTimeout(() => {
+              const node = findRef.current
+              if (node !== null && typeof node.focus === 'function') {
+                node.focus()
+                if (typeof node.select === 'function') node.select()
+              }
+            }, 0)
+            return
+          }
+          if (key === 'Escape' && findOpen) {
+            setFindOpen(false)
+            setFindQuery('')
+            setActiveIndex(0)
+            return
+          }
+          if (key === 'Enter' && findOpen && hits.length > 0) {
+            event.preventDefault()
+            const step = event.shiftKey ? -1 : 1
+            setActiveIndex((index) => (index + step + hits.length) % hits.length)
+          }
+        }
+        window.addEventListener('keydown', onKeyDown, true)
+        return () => window.removeEventListener('keydown', onKeyDown, true)
+      }, [data, findOpen, hits.length])
+
+      // A new query starts at its first match.
+      React.useEffect(() => { setActiveIndex(0) }, [findQuery, data === null])
+      // Bring the active match into view.
+      React.useEffect(() => {
+        const node = activeRowRef.current
+        if (node !== null && typeof node.scrollIntoView === 'function') {
+          node.scrollIntoView({ block: 'center' })
+        }
+      }, [activeIndex, findQuery])
+
+      React.useEffect(() => {
+        if (file === '') return undefined
+        let alive = true
+        setLoading(true)
+        setError('')
+        const body = { file, line, root: payload?.root ?? '', sessionId: payload?.sessionId }
+        post('/index/file', body)
+          .then((next) => {
+            if (!alive) return
+            setData(next)
+          })
+          .catch((cause) => {
+            if (!alive) return
+            setError(String(cause.message || cause))
+          })
+          .finally(() => { if (alive) setLoading(false) })
+        return () => { alive = false }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [file, line, revision, nonce])
+
+      const hit = data !== null && Number.isInteger(data.line) ? data.line : line
+      React.useEffect(() => {
+        const node = hitRef.current
+        if (node && typeof node.scrollIntoView === 'function') {
+          // The pane animates in; scroll once it has its height.
+          setTimeout(() => node.scrollIntoView({ block: 'center' }), 60)
+        }
+      }, [data])
+
+      /** Copy `text` and confirm it in the toast line. */
+      function copy(text, label) {
+        if (typeof text !== 'string' || text === '') return
+        void copyText(text).then((copied) => {
+          show(copied ? `${label} ✓` : `${label} ✗`)
+        })
+      }
+
+      /** The class-menu entries: the name, the qualified name, the path. */
+      function classItems() {
+        const items = [menuItem(t('copyClass'), () => { copy(className, t('copyClass')) })]
+        if (fqcn !== '') items.push(menuItem(t('copyFqcn'), () => { copy(fqcn, t('copyFqcn')) }))
+        items.push(menuItem(t('copyPath'), () => { copy(file, t('copyPath')) }))
+        return items
+      }
+
+      /** The line-menu entries: the declared name when the line declares one. */
+      function lineItems(row) {
+        const text = row !== null && row !== undefined ? String(row.text ?? '') : ''
+        const name = declaredName(text) || className
+        const items = []
+        if (name !== '') items.push(menuItem(t('copyClass'), () => { copy(name, t('copyClass')) }))
+        items.push(menuItem(t('copyLine'), () => { copy(text, t('copyLine')) }))
+        items.push(menuItem(t('copyPath'), () => { copy(file, t('copyPath')) }))
+        return items
+      }
+
+      const parts = splitPath(file)
+      const header = h('div', { style: styles.fileHeader },
+        fileTypeTile(parts.name),
+        className !== ''
+          ? h('span', {
+              style: styles.classChip,
+              title: fqcn !== '' ? fqcn : className,
+              onContextMenu: (event) => { open(event, classItems()) },
+            }, className)
+          : null,
+        h('span', {
+          style: { ...styles.cardTitle, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis' },
+          title: file,
+        }, parts.name),
+        data !== null ? tonePill('muted', `${String(data.total)}`) : null,
+        h('button', {
+          type: 'button',
+          style: findOpen ? { ...styles.iconButton, ...styles.iconButtonOn } : styles.iconButton,
+          title: t('findTitle'),
+          'aria-label': t('findTitle'),
+          onClick: () => {
+            setFindOpen((open) => !open)
+            if (!findOpen) {
+              setTimeout(() => {
+                const node = findRef.current
+                if (node !== null && typeof node.focus === 'function') node.focus()
+              }, 0)
+            }
+          },
+        }, h(Icon, { name: 'search', size: 13 })),
+        h('button', {
+          type: 'button',
+          style: styles.iconButton,
+          title: t('refresh'),
+          'aria-label': t('refresh'),
+          disabled: loading,
+          onClick: () => setNonce((current) => current + 1),
+        }, h(Icon, { name: 'refresh', size: 13 })),
+      )
+
+      const findBar = findOpen
+        ? h('div', { style: styles.findBar },
+            h('input', {
+              ref: findRef,
+              style: styles.findInput,
+              value: findQuery,
+              placeholder: t('findPlaceholder'),
+              spellCheck: false,
+              onChange: (event) => setFindQuery(event.target.value),
+            }),
+            h('span', {
+              style: hits.length === 0 && findQuery !== '' ? { ...styles.findCount, ...styles.findCountMiss } : styles.findCount,
+            }, findQuery === ''
+              ? ''
+              : hits.length === 0
+                ? t('findNone')
+                : `${String(Math.min(activeIndex + 1, hits.length))}/${String(hits.length)}`),
+            h('button', {
+              type: 'button',
+              style: styles.findButton,
+              title: t('findPrev'),
+              disabled: hits.length === 0,
+              onClick: () => setActiveIndex((index) => (index - 1 + hits.length) % hits.length),
+            }, '↑'),
+            h('button', {
+              type: 'button',
+              style: styles.findButton,
+              title: t('findNext'),
+              disabled: hits.length === 0,
+              onClick: () => setActiveIndex((index) => (index + 1) % hits.length),
+            }, '↓'),
+            h('button', {
+              type: 'button',
+              style: styles.findButton,
+              title: t('findClose'),
+              onClick: () => { setFindOpen(false); setFindQuery(''); setActiveIndex(0) },
+            }, '✕'),
+          )
+        : null
+
+      let bodyNode
+      if (file === '') {
+        bodyNode = h('div', { style: styles.centered },
+          h('span', { style: styles.centeredTitle }, t('fileMissingTitle')),
+          h('span', { style: styles.centeredText }, t('fileMissingText')),
+        )
+      } else if (error !== '') {
+        bodyNode = h('div', { style: styles.centered },
+          h('span', { style: styles.centeredTitle }, t('fileFailed')),
+          h('span', { style: styles.centeredText }, error),
+        )
+      } else if (data === null) {
+        bodyNode = h('div', { style: styles.centered },
+          h('span', { style: styles.centeredText }, t('loadingCode')),
+        )
+      } else {
+        bodyNode = h('div', { style: styles.codeScroll, 'data-idea-code': '1' },
+          ...data.lines.map((row) => {
+            const ranges = hitsByLine.get(row.number)
+            const isActive = row.number === activeRow
+            const base = row.number === hit ? { ...styles.codeRow, ...styles.codeHit } : styles.codeRow
+            return h('div', {
+              key: row.number,
+              ref: isActive ? activeRowRef : (row.number === hit ? hitRef : undefined),
+              style: isActive ? { ...base, ...styles.codeMatchRow } : base,
+              onContextMenu: (event) => { open(event, lineItems(row)) },
+            },
+              h('span', { style: ranges === undefined ? styles.codeMarkerIdle : styles.codeMarker }),
+              h('span', {
+                style: ranges === undefined ? styles.codeNumber : { ...styles.codeNumber, ...styles.codeNumberMarked },
+              }, String(row.number)),
+              h('span', { style: styles.codeText }, highlightLine(row.text, ranges, isActive ? activeHit : null)),
+            )
+          }),
+          data.truncated === true
+            ? h('div', { style: { ...styles.hint, padding: '6px 10px' } }, t('fileTruncated'))
+            : null,
+        )
+      }
+
+      return h('div', { style: styles.root, 'data-idea-file-view': '1' },
+        header,
+        findBar,
+        bodyNode,
+        h(ContextMenu, { menu, close }),
+        toast !== '' ? h('div', { style: styles.toast }, toast) : null,
+      )
+    }
+
+    /** The tab title seat for `idea-file`: `OrderService.java:42`. */
+    function FileTitle(props) {
+      let info = null
+      try {
+        info = props && typeof props.useTabInfo === 'function' ? props.useTabInfo() : null
+      } catch { /* the record may not be committed yet; the registry still knows the file */ }
+      const navigation = info && info.tab && info.tab.navigation ? info.tab.navigation : null
+      const params = (navigation && navigation.params) || {}
+      const payload = filePayloadOf(params)
+      const file = payload !== null && typeof payload.file === 'string' ? payload.file : ''
+      const line = payload !== null && Number.isInteger(payload.line) ? payload.line : 0
+      const parts = splitPath(file)
+      const text = file === '' ? 'idea-file' : `${parts.name}${line > 0 ? `:${String(line)}` : ''}`
+      return h('span', {
+        style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+        title: file,
+      }, text)
+    }
+
+    /** The one-per-file page type: every open is its own tab. */
+    function fileDefinition(t) {
+      return {
+        id: FILE_ID,
+        kind: FILE_KIND,
+        multiple: true,
+        title: () => t('fileTab'),
+      }
+    }
+
+    return {
+      inject: ['slots', 'sidebarRightTabs', 'sidebarRight', 'shortcuts', 'locale'],
+      apply(ctx) {
+        hostContext = ctx
+        let translate
+        try {
+          translate = ctx.locale.bind(NS)
+          ctx.effect(() => ctx.locale.register(NS, {
+            zh: {
+              tab: '类检索',
+              guide: '按名称检索 Java 类',
+              searchTab: '类检索',
+              filesTab: '文件',
+              filePlaceholder: '输入文件名或路径，如 UserController / service/order',
+              fileHint: '按文件名优先、路径其次匹配整个工程，双击打开代码（与类检索同一套分页）',
+              emptyFileTitle: '按文件名检索',
+              noFiles: '没有匹配的文件',
+              gitTab: 'Git',
+              searchPlaceholder: '输入类名，如 OrderService / DeWu-BusinessGetOrder',
+              searchHint: '支持类名、包名/路径片段与驼峰缩写，用 - 或 / 组合（Ctrl+Shift+N 打开）',
+              commandSearch: '检索 Java 类',
+              clear: '清空',
+              refresh: '刷新',
+              repoPath: '仓库根目录',
+              repoPathHint: '仓库根目录（默认跟随会话工作区）',
+              usingSessionRoot: '根目录：当前会话工作区',
+              connected: '已连接宿主',
+              connecting: '连接中…',
+              clean: '工作树干净',
+              cleanTitle: '工作树干净',
+              cleanText: '没有暂存、修改或未跟踪的文件。',
+              changes: '{count} 个文件有改动',
+              staged: '已暂存',
+              change_M: '修改',
+              change_A: '新增',
+              change_D: '删除',
+              change_R: '重命名',
+              change_C: '复制',
+              change_T: '类型变更',
+              change_U: '冲突',
+              'change_?': '未跟踪',
+              unstaged: '未暂存',
+              notRepoTitle: '不是 Git 仓库',
+              notRepoText: '把上面的根目录改成仓库所在目录（例如 ~/projects/my-app），再点刷新。',
+              loadingGit: '正在读取仓库状态…',
+              loadingDiff: '正在读取差异…',
+              emptyDiff: '没有差异内容（可能是二进制文件或空改动）。',
+              untrackedNoDiff: '未跟踪文件还没有可比较的改动；双击这一行或在右键里「打开文件」查看内容。',
+              viewFailed: '这个视图渲染失败了',
+              emptySearchTitle: '按类名检索',
+              noResults: '没有匹配的类型',
+              searching: '检索中…',
+              truncatedHint: '目录文件过多：已索引 {n} / 共 {total} 个文件，未索引的部分搜不到；建议把根目录定位到具体项目',
+              otherKinds: '当前类型没有匹配，其它类型有 {n} 条',
+              showAllKinds: '查看全部类型',
+              viewList: '列表',
+              viewDir: '目录',
+              viewModule: '模块',
+              repoRoot: '（仓库根）',
+              groupBy: '分组依据',
+              expandAll: '展开全部',
+              collapseAll: '折叠全部',
+              filesTruncatedHint: '目录文件过多，只列出了前一部分；建议把根目录定位到具体项目',
+              readOnly: '只读',
+              indexBuilding: '正在索引 Java 类…{progress}%（共 {files} 个文件）',
+              indexReady: '索引就绪：{total} 个类型 · {files} 个文件 · {failed} 个解析失败 · {ms} ms',
+              rebuilding: '后台正在同步索引，先显示上一次的结果',
+              fileTab: '类源码',
+              loadingCode: '读取源码…',
+              fileFailed: '打不开这个文件',
+              fileTruncated: '文件过长，只显示前 4000 行。',
+              fileMissingTitle: '这个标签没有文件信息',
+              fileMissingText: '从左侧检索结果里重新点开一个类。',
+              copyClass: '复制类名',
+              copyFqcn: '复制全限定名',
+              copyLine: '复制这一行',
+              copyPath: '复制文件路径',
+              findTitle: '在文件中查找（Ctrl+F）',
+              findPlaceholder: '查找',
+              findNone: '无匹配',
+              findPrev: '上一个（Shift+Enter）',
+              findNext: '下一个（Enter）',
+              findClose: '关闭查找（Esc）',
+              envTitle: '环境检查',
+              envDismiss: '知道了',
+              envFix: '运行',
+              env_node: 'Node.js {version} · {platform}',
+              env_node_old: 'Node.js {version} 版本过旧，本插件需要 22 以上。',
+              env_parser: 'Java 解析器已加载（语法树模式）。',
+              env_parser_missing: '未安装 java-parser，类检索退化为正则模式（只识别顶层类型）。',
+              env_service_fs: '缺少 fs 服务，读不到源码。',
+              env_service_webServer: '缺少 webServer 服务，面板拿不到数据。',
+              env_service_connection: '缺少连接鉴权服务，所有请求都会被拒绝。',
+              env_cache: '索引缓存可写：{dir}',
+              env_cache_broken: '索引缓存不可写（{reason}），每次启动都要重建索引。',
+              env_git: '{version}',
+              env_git_missing: 'PATH 里找不到 git，Git 视图不可用（类检索与文件搜索不受影响）。',
+              env_watch: '文件改动会被实时捕获。',
+              env_watch_poll: '当前平台不支持递归监听，改动每 {seconds} 秒轮询一次。',
+              filterAll: '全部',
+              filter_class: '类',
+              filter_interface: '接口',
+              filter_enum: '枚举',
+              filter_annotation: '注解',
+              previewHint: '选中结果后在这里预览源码',
+              loadingPreview: '正在读取源码…',
+              openInTab: '在标签页中打开',
+              openFile: '打开文件',
+              showDiff: '查看差异',
+              prevPage: '上一页',
+              nextPage: '下一页',
+              pageInfo: '第 {page}/{pages} 页 · 共 {total} 条',
+              pageSize: '每页条数',
+              pageSizeOption: '{n} 条/页',
+            },
+            en: {
+              tab: 'Class Search',
+              guide: 'Find Java classes by name',
+              searchTab: 'Classes',
+              filesTab: 'Files',
+              filePlaceholder: 'File name or path, e.g. UserController / service/order',
+              fileHint: 'File name first, path second, across the whole project; double-click to open (same paging as class search)',
+              emptyFileTitle: 'Go to file',
+              noFiles: 'No matching files',
+              gitTab: 'Git',
+              searchPlaceholder: 'Type a class name, e.g. OrderService / DeWu-BusinessGetOrder',
+              searchHint: 'Name, package/path fragment or camel-case initials; combine with - or / (Ctrl+Shift+N opens)',
+              commandSearch: 'Search Java classes',
+              clear: 'Clear',
+              refresh: 'Refresh',
+              repoPath: 'Repository root',
+              repoPathHint: 'Repository root (session workspace by default)',
+              usingSessionRoot: 'Root: the session workspace',
+              connected: 'Host connected',
+              connecting: 'Connecting…',
+              clean: 'Working tree clean',
+              cleanTitle: 'Working tree clean',
+              cleanText: 'Nothing staged, modified or untracked.',
+              changes: '{count} changed file(s)',
+              staged: 'Staged',
+              change_M: 'Modified',
+              change_A: 'Added',
+              change_D: 'Deleted',
+              change_R: 'Renamed',
+              change_C: 'Copied',
+              change_T: 'Type changed',
+              change_U: 'Conflicted',
+              'change_?': 'Untracked',
+              unstaged: 'Changes',
+              notRepoTitle: 'Not a Git repository',
+              notRepoText: 'Point the root above at a repository (for example ~/projects/my-app), then refresh.',
+              loadingGit: 'Reading repository state…',
+              loadingDiff: 'Reading the diff…',
+              emptyDiff: 'No diff content (binary file or empty change).',
+              untrackedNoDiff: 'This file is untracked, so there is no diff yet. Double-click the row (or use “Open file”) to read it.',
+              viewFailed: 'This view failed to render',
+              emptySearchTitle: 'Search by class name',
+              noResults: 'No matching types',
+              searching: 'Searching…',
+              truncatedHint: 'Too many files here — indexed {n} of {total}; the rest is not searchable. Point the root at one project.',
+              otherKinds: 'Nothing of this kind matches, but other kinds have {n} hits',
+              showAllKinds: 'Show all kinds',
+              viewList: 'List',
+              viewDir: 'Directories',
+              viewModule: 'Modules',
+              repoRoot: '(repository root)',
+              groupBy: 'Group by',
+              expandAll: 'Expand all',
+              collapseAll: 'Collapse all',
+              filesTruncatedHint: 'Too many files in this root — only part of the list is shown. Point the root at one project.',
+              readOnly: 'read-only',
+              indexBuilding: 'Indexing Java classes… {progress}% ({files} files)',
+              indexReady: 'Index ready: {total} types · {files} files · {failed} failed · {ms} ms',
+              rebuilding: 'Syncing the index in the background — showing the previous build',
+              fileTab: 'Source',
+              loadingCode: 'Reading the file…',
+              fileFailed: 'Cannot open this file',
+              fileTruncated: 'The file is long; only the first 4000 lines are shown.',
+              fileMissingTitle: 'This tab has no file',
+              fileMissingText: 'Open a class again from the search results.',
+              copyClass: 'Copy class name',
+              copyFqcn: 'Copy fully qualified name',
+              copyLine: 'Copy this line',
+              copyPath: 'Copy file path',
+              findTitle: 'Find in file (Ctrl+F)',
+              findPlaceholder: 'Find',
+              findNone: 'No matches',
+              findPrev: 'Previous match (Shift+Enter)',
+              findNext: 'Next match (Enter)',
+              findClose: 'Close find (Esc)',
+              envTitle: 'Environment check',
+              envDismiss: 'Dismiss',
+              envFix: 'run',
+              env_node: 'Node.js {version} · {platform}',
+              env_node_old: 'Node.js {version} is too old; this plugin needs 22 or newer.',
+              env_parser: 'Java parser loaded (syntax-tree mode).',
+              env_parser_missing: 'java-parser is not installed; class search falls back to a regex scan (top-level types only).',
+              env_service_fs: 'The fs service is missing, so sources cannot be read.',
+              env_service_webServer: 'The webServer service is missing, so the panel has no API.',
+              env_service_connection: 'The connection service is missing, so every request is refused.',
+              env_cache: 'Index cache is writable at {dir}.',
+              env_cache_broken: 'Index cache is not writable ({reason}); the index rebuilds on every start.',
+              env_git: '{version}',
+              env_git_missing: 'git is not on PATH, so the Git view is unavailable (class and file search still work).',
+              env_watch: 'File changes are picked up live.',
+              env_watch_poll: 'This platform cannot watch recursively; changes are picked up every {seconds} s.',
+              filterAll: 'All',
+              filter_class: 'Class',
+              filter_interface: 'Interface',
+              filter_enum: 'Enum',
+              filter_annotation: 'Annotation',
+              previewHint: 'Select a result to preview its source here',
+              loadingPreview: 'Loading source…',
+              openInTab: 'Open in a tab',
+              openFile: 'Open file',
+              showDiff: 'Show diff',
+              prevPage: 'Previous page',
+              nextPage: 'Next page',
+              pageInfo: 'Page {page}/{pages} · {total} matches',
+              pageSize: 'Page size',
+              pageSizeOption: '{n} per page',
+            },
+          }), 'dsh-idea-plugin: locale')
+        } catch (cause) {
+          report('locale', cause)
+        }
+
+        try {
+          ctx.effect(() => ctx.sidebarRightTabs.register({
+            id: 'dsh-idea-plugin',
+            kind: KIND,
+            priority: 'extension',
+            title: () => translate('tab'),
+            guide: [
+              {
+                id: 'search',
+                order: 20,
+                title: () => translate('tab'),
+                description: () => translate('guide'),
+              },
+            ],
+          }), 'dsh-idea-plugin: tab type')
+        } catch (cause) {
+          report('tabType', cause)
+        }
+
+        try {
+          ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+            name: 'sidebar.right.pane.tab',
+            key: 'dsh-idea-plugin',
+            locale: NS,
+          }, IdeaPanel)), 'dsh-idea-plugin: panel body')
+        } catch (cause) {
+          report('body', cause)
+        }
+
+        // One tab per opened file: `multiple` gives every open a fresh address,
+        // and the title seat below replaces the static title with the file name.
+        try {
+          ctx.effect(() => ctx.sidebarRightTabs.register(fileDefinition(translate)), 'dsh-idea-plugin: file type')
+        } catch (cause) {
+          report('fileType', cause)
+        }
+
+        try {
+          ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+            name: 'sidebar.right.pane.tab',
+            key: FILE_ID,
+            locale: NS,
+          }, FileView)), 'dsh-idea-plugin: file body')
+        } catch (cause) {
+          report('fileBody', cause)
+        }
+
+        try {
+          ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
+            name: 'sidebar.right.pane.tab.title',
+            key: FILE_ID,
+          }, FileTitle)), 'dsh-idea-plugin: file title')
+        } catch (cause) {
+          report('fileTitle', cause)
+        }
+
+        // Ctrl+Shift+N opens the panel and focuses its search box — IDEA's
+        // "go to file" gesture. Ctrl+N alone is the desktop's "new session".
+        // Registration can reject (a duplicate id or an overlapping default), so
+        // a failed binding must not take the panel down with it.
+        ctx.effect(() => {
+          try {
+            const registration = ctx.shortcuts.register({
+              id: 'dsh-idea-plugin.search',
+              label: () => translate('commandSearch'),
+              aliases: ['class search', 'find class', 'idea search'],
+              defaults: {
+                'desktop:windows': { code: 'KeyN', modifiers: ['primary', 'shift'] },
+                'desktop:macos': { code: 'KeyN', modifiers: ['primary', 'shift'] },
+                'desktop:linux': { code: 'KeyN', modifiers: ['primary', 'shift'] },
+                // The Web runtime rejects most browser-reserved combinations, so
+                // only the two profiles that accept primary+shift are bound here;
+                // `web:linux` stays unbound (`bindingIssue` → `unsupported-browser`).
+                'web:windows': { code: 'KeyN', modifiers: ['primary', 'shift'] },
+                'web:macos': { code: 'KeyN', modifiers: ['primary', 'shift'] },
+              },
+              regions: ['page', 'editable'],
+              modals: [],
+              resolve: () => ({
+                status: 'handled',
+                run: () => {
+                  ctx.sidebarRight.openTab(KIND)
+                  requestSearchFocus()
+                },
+              }),
+            })
+            return registration
+          } catch (cause) {
+            report('shortcut', cause)
+            ctx.logger?.warn?.(`[${NS}] Ctrl+Shift+N is unavailable: ${String(cause?.message ?? cause)}`)
+            return undefined
+          }
+        }, 'dsh-idea-plugin: Ctrl+Shift+N')
+
+      },
+    }
+  },
+})

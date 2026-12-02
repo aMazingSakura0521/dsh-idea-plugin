@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Local caches and logs produced by the plugin at runtime
+.dsh/
+*.log
+*.tmp
+dsh-idea-plugin-client.*
+
+# Editor and OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Build output (the browser half is a hand-written bundle, so this is only a
+# guard against a future build step)
+dist/
+coverage/

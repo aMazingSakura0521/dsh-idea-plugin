@@ -1,0 +1,6 @@
+# dsh-idea-plugin bundle patch: mounts the host half of the plugin into a dsh
+# profile composition. The browser half ships as `./client` and is picked up by
+# the `dsh.client` manifest section in package.json.
+- insert:
+    - id: dsh-idea-plugin
+      name: 'dsh-idea-plugin'
