@@ -194,17 +194,50 @@ thing it can repair for free, a missing cache directory, it creates itself.
 ## Install
 
 The plugin is a Cordis *bundle*: a host half (`lib/index.js`) plus a browser half
-(`client.js`). There are three ways in, from most to least convenient.
+(`client.js`). It is published on npm as `dsh-idea-plugin`; install it from there.
+The local routes further down are for running your own checkout of the plugin.
 
-### 1. DSH plugin manager (recommended)
+### 1. From npm (recommended)
 
-1. Open **Settings -> Plugins** in DSH.
-2. Choose **install a third-party plugin -> from a local directory**.
-3. Point it at your clone of this repository, e.g. `~/projects/dsh-idea-plugin`.
-4. Enable it, then reload the page (**menu -> Reload page**; the desktop window
-   does not respond to `F5`).
+In DSH: open **Settings -> Plugins**, choose **install a third-party plugin**, and
+enter the package name:
 
-### 2. Link it into a profile by hand
+```text
+dsh-idea-plugin
+```
+
+Enable the row, then reload the page (**menu -> Reload page**; the desktop window
+does not respond to `F5`).
+
+The same thing from a shell, straight into a profile:
+
+```bash
+cd ~/.dsh/profiles/desktop        # your profile directory
+pnpm add dsh-idea-plugin
+```
+
+Then add `"dsh-idea-plugin"` to the `dsh.profile.bundles` array in that profile's
+`package.json` (anywhere in the array) and restart DSH.
+
+Because the host asks the registry for the version, the GitHub pre-check that can
+time out never runs — this is the route to use when GitHub is unreachable. If the
+public registry is slow, use a mirror:
+
+```bash
+npm config set registry https://registry.npmmirror.com
+```
+
+### 2. From a local directory (working on the plugin)
+
+1. Clone the repository.
+2. In DSH: **Settings -> Plugins -> install a third-party plugin -> from a local
+   directory**, and point it at the clone.
+3. Enable it and reload the page.
+
+A linked directory ignores the `files` list, so this is also how you test a file
+you have not added to `package.json` yet.
+
+### 3. Link it into a profile by hand
 
 ```bash
 git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
@@ -215,7 +248,7 @@ pnpm add link:$HOME/projects/dsh-idea-plugin
 Then add `"dsh-idea-plugin"` to the `dsh.profile.bundles` array in that profile's
 `package.json` (anywhere in the array) and restart DSH.
 
-### 3. From a packed tarball
+### 4. From a packed tarball
 
 ```bash
 cd dsh-idea-plugin && npm pack        # produces dsh-idea-plugin-1.0.0.tgz

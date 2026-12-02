@@ -146,16 +146,42 @@ GUI 进程的 `PATH` 不一定和终端一致：Git for Windows 可以装好却�
 
 ## 安装
 
-插件是一个 Cordis bundle：宿主半 `lib/index.js` + 浏览器半 `client.js`。三种安装方式，从省事到可控：
+插件是一个 Cordis bundle：宿主半 `lib/index.js` + 浏览器半 `client.js`。已发布到 npm，包名 `dsh-idea-plugin`，直接按名字装即可；下面几条本地路线是给「改插件本身」用的。
 
-### 1. DSH 插件管理器（推荐）
+### 1. 从 npm 安装（推荐）
 
-1. 打开 DSH 的 **设置 → 插件**；
-2. 选择 **安装第三方插件 → 从本地目录**；
-3. 指向本仓库的克隆目录，例如 `~/projects/dsh-idea-plugin`；
-4. 启用后刷新页面（**菜单 → 刷新页面**；桌面窗口不响应 `F5`）。
+在 DSH 里：**设置 → 插件 → 安装第三方插件**，输入包名：
 
-### 2. 手动 link 进 profile
+```text
+dsh-idea-plugin
+```
+
+启用后刷新页面（**菜单 → 刷新页面**；桌面窗口不响应 `F5`）。
+
+也可以直接在终端装进 profile：
+
+```bash
+cd ~/.dsh/profiles/desktop        # 你的 profile 目录
+pnpm add dsh-idea-plugin
+```
+
+再把 `"dsh-idea-plugin"` 加进该 profile `package.json` 的 `dsh.profile.bundles` 数组（放在任意位置），然后重启 DSH。
+
+这条路不会触发那个会超时的 GitHub 预检查——宿主只向 npm 源要版本号，所以 GitHub 访问不通时应该用这种方式。公共源慢就换镜像：
+
+```bash
+npm config set registry https://registry.npmmirror.com
+```
+
+### 2. 从本地目录安装（改插件时用）
+
+1. 克隆仓库；
+2. DSH 里 **设置 → 插件 → 安装第三方插件 → 从本地目录**，指向克隆目录；
+3. 启用并刷新页面。
+
+link 进去的目录会忽略 `files` 白名单，所以「还没写进 `package.json` 的新文件」也能这样测。
+
+### 3. 手动 link 进 profile
 
 ```bash
 git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
@@ -165,7 +191,7 @@ pnpm add link:$HOME/projects/dsh-idea-plugin
 
 再把 `"dsh-idea-plugin"` 加进该 profile `package.json` 的 `dsh.profile.bundles` 数组（放在任意位置），然后重启 DSH。
 
-### 3. 从打包的 tarball 安装
+### 4. 从打包的 tarball 安装
 
 ```bash
 cd dsh-idea-plugin && npm pack        # 生成 dsh-idea-plugin-1.0.0.tgz
