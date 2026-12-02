@@ -116,6 +116,11 @@ A published version cannot be overwritten. A bad release can be unpublished with
 72 hours (`npm unpublish <name>@<version>`); afterwards only `npm deprecate`
 remains. So run `npm test` and `npm pack --dry-run` before step 4.
 
+A Chinese walkthrough of the same procedure, including the npmjs.com side (account,
+email verification, 2FA, tokens) and the error table, is in
+[`PUBLISHING.md`](PUBLISHING.md). That file is intentionally outside the `files`
+list, so it ships with the repository but not with the package.
+
 ## Reporting bugs
 
 Open an issue with:
