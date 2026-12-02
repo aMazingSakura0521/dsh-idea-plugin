@@ -1,6 +1,6 @@
 # Third-party notices
 
-`dsh-idea-falsh` is distributed under the MIT license (see `LICENSE`). It
+`dsh-idea-plugin` is distributed under the MIT license (see `LICENSE`). It
 bundles or depends on the following third-party software.
 
 ## java-parser

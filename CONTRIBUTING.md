@@ -1,4 +1,4 @@
-# Contributing to dsh-idea-falsh
+# Contributing to dsh-idea-plugin
 
 Thanks for taking the time to contribute. This plugin is a DSH *bundle*: a host
 half that runs inside the DSH Host process and a browser half that renders in the
@@ -8,8 +8,8 @@ so what you edit is what runs.
 ## Getting set up
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
-cd dsh-idea-falsh
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+cd dsh-idea-plugin
 npm install
 npm test
 ```
@@ -90,6 +90,31 @@ That command is not part of `npm test` because it talks to the internet.
 - In the PR description, say what changed, why, and how you verified it (which
   suite, and what you tried inside DSH).
 - Mention screenshots for anything visual — a 360 px panel is easy to break.
+
+## Releasing
+
+Publishing is a manual step; merging a pull request publishes nothing.
+
+1. Log in as someone with publish rights: `npm login`, then `npm whoami`.
+2. Bump the version and the changelog in the same commit:
+   `npm version patch|minor|major`, then edit `CHANGELOG.md` (the `npm version`
+   commit carries the tag).
+3. Check what would actually ship: `npm pack --dry-run`. The `files` list is the
+   contract — `lib/`, `client.js`, `cordis.patch.yml`, `icon.svg`, `locale/`,
+   `docs/`, the READMEs, `CHANGELOG.md`, `LICENSE`, `THIRD-PARTY-NOTICES.md`. A new
+   runtime file that is not listed there works in a linked clone and is missing
+   from the tarball, so add it to `files` in the same change.
+4. Publish: `npm publish`. Unscoped packages are public; a scoped one needs
+   `--access public`.
+5. Verify from outside the repository: `npm view dsh-idea-plugin version`, then
+   in an empty directory `npm i dsh-idea-plugin` and confirm the plugin still
+   appears in DSH.
+6. npmmirror syncs on its own with a delay; force it at
+   `https://npmmirror.com/sync/dsh-idea-plugin` if you are in a hurry.
+
+A published version cannot be overwritten. A bad release can be unpublished within
+72 hours (`npm unpublish <name>@<version>`); afterwards only `npm deprecate`
+remains. So run `npm test` and `npm pack --dry-run` before step 4.
 
 ## Reporting bugs
 

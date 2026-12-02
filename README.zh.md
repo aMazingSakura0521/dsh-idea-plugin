@@ -1,10 +1,10 @@
-# dsh-idea-falsh
+# dsh-idea-plugin
 
 **IDEA 式的类检索、文件检索和只读 Git 浏览器，做成 DSH 右侧栏面板，和 `dsh-ide` 并排。**
 
 IntelliJ IDEA 里「按类名找类」是 `Ctrl+N`；在 DeepSeek Harness 里 `Ctrl+N` 已被桌面端的「新建会话」占用，所以本插件把同一个手势放在 **`Ctrl+Shift+N`**（macOS 上是 `Cmd+Shift+N`）：一个右侧面板在后台索引 Java 源码，按 IDEA *symbol chooser* 的方式检索，并就地查看差异。
 
-- **全项目类检索** — 类名、包片段、路径片段、驼峰缩写都能用（`BEB`、`dewu/order`、`DeWu-BusinessGetOrder`、`polyapibase.BaseEtsyBusiness`）；结果排序、分页，并可按声明类型（class / interface / enum / annotation）过滤。
+- **全项目类检索** — 类名、包片段、路径片段、驼峰缩写都能用（`COS`、`shop/order`、`Shop-CommerceOrder`、`billing.CommerceOrderService`）；结果排序、分页，并可按声明类型（class / interface / enum / annotation）过滤。
 - **先预览再打开** — 单击在列表右侧看声明上下文；双击 / 回车 / 右键「在标签页中打开」才新开 tab 并滚动到声明行。
 - **文件也能搜** — 同样的分页与预览，覆盖**所有**文件，不只 Java。
 - **只读 Git** — 分支、上游、领先/落后、暂存与未暂存变更、彩色差异；可按「列表 / 目录 / 模块」分组，支持全部展开与全部折叠；任何改动（含未跟踪文件）都能直接开源码 tab。
@@ -24,15 +24,15 @@ flowchart LR
   end
 
   subgraph Host["宿主半 — lib/（Node，跑在 DSH 里）"]
-    API["POST /dsh-idea-falsh/api/*<br/>围栏 → 路由 → JSON"]
+    API["POST /dsh-idea-plugin/api/*<br/>围栏 → 路由 → JSON"]
     Idx["indexer.js<br/>解析 · 缓存 · 监听 · 排序"]
     Git["git.js<br/>execFile，只读 argv"]
     Env["preflight.js<br/>环境预检"]
   end
 
-  Cache[("索引缓存<br/>%LOCALAPPDATA%/dsh-idea-falsh/index")]
+  Cache[("索引缓存<br/>%LOCALAPPDATA%/dsh-idea-plugin/index")]
   Src[("根目录下的 .java / 任意文件")]
-  GitBin["git（PATH）"]
+  GitBin["git（自动定位）"]
 
   Panel -- "fetch，同源" --> API
   FileTab -- "fetch，同源" --> API
@@ -55,7 +55,7 @@ sequenceDiagram
   participant I as 索引器
   participant D as 缓存
 
-  U->>P: 输入 "DeWu-BusinessGetOrder"
+  U->>P: 输入 "Shop-CommerceOrder"
   P->>H: POST /index/search {query, offset, limit, kinds}
   H->>I: search(root, query, 分页)
   I->>D: 载入快照（每个根目录一次）
@@ -99,15 +99,44 @@ stateDiagram-v2
 |---|---|
 | DSH | 带右侧栏（`dsh-client-ui-sidebar-right`）的桌面版，0.2.x |
 | Node.js | 22 及以上（用 Host 自带运行时） |
-| Git | 在 `PATH` 里 —— 只有 Git 视图需要 |
+| Git | 任意版本；插件会自己定位，只有 Git 视图需要 |
 | Java | **不需要**，解析器随插件分发 |
+
+插件行与右侧栏标签显示的名字是 **`dsh-idea-plugin`**，与 npm 包名一致，装完不用在「包名」和「显示名」之间换算。
+
+### git 从哪里来
+
+GUI 进程的 `PATH` 不一定和终端一致：Git for Windows 可以装好却不写 `PATH`，从快捷方式启动的桌面应用可能带着一份过期的环境变量，macOS 上 Xcode 命令行工具也不在 `/usr/bin`。所以插件不信单一环境变量，而是按四步定位，命中即停：
+
+1. 该插件行配置里的 `gitPath`（`cordis.patch.yml`，见 [配置](#配置)）；
+2. 环境变量 `DSH_IDEA_GIT`；
+3. Host 的 `PATH` 里每一个目录，按顺序；
+4. 各平台的常见安装目录 —— `%ProgramFiles%\Git\cmd`、`%LOCALAPPDATA%\Programs\Git\cmd`、GitHub Desktop 自带的 git、Chocolatey、Scoop、`/opt/homebrew/bin`、`/usr/local/bin`、`/Applications/Xcode.app/.../usr/bin` 等。
+
+解析到的绝对路径会被缓存；如果它失效了（git 被移动或卸载），会在报错前重新找一次。环境预检会把找到的路径显示出来，所以「我终端里明明有 git」在面板里就有答案。
+
+### 配置
+
+插件行认两个可选的字符串配置：
+
+```yaml
+- id: dsh-idea-plugin
+  name: "dsh-idea-plugin"
+  config:
+    gitPath: "C:/Program Files/Git/cmd/git.exe"
+```
+
+| 键 | 含义 |
+|---|---|
+| `gitPath` | 要使用的 `git` 绝对路径，优先于其它所有查找方式 |
+| `DSH_IDEA_GIT`（环境变量） | 同上，适合 CI 或不便改 profile 的场景 |
 
 ### 环境预检
 
 面板一打开就会问宿主「这套安装缺什么」（`POST /api/env/check`），只有真出问题时才显示一条可关闭的提示条：
 
 - 解析器缺失 → 类检索退化为正则模式（只识别顶层类型）；
-- `git` 不在 `PATH` → Git 视图不可用（类检索与文件搜索不受影响）；
+- `git` 在 `PATH` 和常见安装目录里都找不到 → Git 视图不可用（类检索与文件搜索不受影响）；位置特殊时用 `gitPath` 或 `DSH_IDEA_GIT` 指定；
 - 缓存目录不可写 → 每次启动都要重建索引；
 - 宿主服务缺失（`fs` / `webServer` / `connection`）→ 直接指出缺哪一个。
 
@@ -123,26 +152,26 @@ stateDiagram-v2
 
 1. 打开 DSH 的 **设置 → 插件**；
 2. 选择 **安装第三方插件 → 从本地目录**；
-3. 指向本仓库的克隆目录，例如 `~/projects/dsh-idea-falsh`；
+3. 指向本仓库的克隆目录，例如 `~/projects/dsh-idea-plugin`；
 4. 启用后刷新页面（**菜单 → 刷新页面**；桌面窗口不响应 `F5`）。
 
 ### 2. 手动 link 进 profile
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
 cd ~/.dsh/profiles/desktop            # 你的 profile 目录
-pnpm add link:$HOME/projects/dsh-idea-falsh
+pnpm add link:$HOME/projects/dsh-idea-plugin
 ```
 
-再把 `"dsh-idea-falsh"` 加进该 profile `package.json` 的 `dsh.profile.bundles` 数组（放在任意位置），然后重启 DSH。
+再把 `"dsh-idea-plugin"` 加进该 profile `package.json` 的 `dsh.profile.bundles` 数组（放在任意位置），然后重启 DSH。
 
 ### 3. 从打包的 tarball 安装
 
 ```bash
-cd dsh-idea-falsh && npm pack        # 生成 dsh-idea-falsh-1.0.0.tgz
+cd dsh-idea-plugin && npm pack        # 生成 dsh-idea-plugin-1.0.0.tgz
 ```
 
-用插件管理器的「从文件安装」选中它，或 `pnpm add file:./dsh-idea-falsh-1.0.0.tgz` 并同样补 `dsh.profile.bundles`。
+用插件管理器的「从文件安装」选中它，或 `pnpm add file:./dsh-idea-plugin-1.0.0.tgz` 并同样补 `dsh.profile.bundles`。
 
 > 依赖随插件一起走：唯一运行时依赖是 [`java-parser`](https://github.com/jhipster/prettier-java)（Apache-2.0，约 257 KB，纯 JavaScript）。没有原生模块、没有外部二进制、不需要 JDK。
 
@@ -158,11 +187,11 @@ cd dsh-idea-falsh && npm pack        # 生成 dsh-idea-falsh-1.0.0.tgz
 
 | 输入 | 命中 |
 |---|---|
-| `BaseEtsyBusiness` | 同名类（精确匹配排最前） |
-| `dewu/order` | `dewu/order` 包路径下的所有声明 |
-| `DeWu-BusinessGetOrder` | `.../dewu/...` 下的 `BusinessGetOrder` |
-| `BEB` | 驼峰首字母缩写 |
-| `polyapibase.BaseEtsyBusiness` | 全限定名 |
+| `CommerceOrderService` | 同名类（精确匹配排最前） |
+| `shop/order` | `shop/order` 包路径下的所有声明 |
+| `Shop-CommerceOrder` | `.../shop/...` 下的 `CommerceOrder` |
+| `COS` | 驼峰首字母缩写 |
+| `billing.CommerceOrderService` | 全限定名 |
 
 `↑` / `↓` 移动选中，**单击在右侧预览**，**双击 / `Enter` / 右键「在标签页中打开」** 打开文件。顶部胶囊按声明类型过滤；底部分页可选 50 / 100 / 200 / 500 条并翻页。当前类型没有结果但其它类型有时，会提示「其它类型有 N 条」。
 
@@ -203,7 +232,7 @@ cd dsh-idea-falsh && npm pack        # 生成 dsh-idea-falsh-1.0.0.tgz
 - **不写你的仓库** —— `git` 以 `execFile('git', argv)` 调用（无 shell），`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`，只用 `rev-parse` / `status` / `log` / `diff` 这些只读子命令。
 - **文件读取有围栏** —— 必须是**相对工作区根目录**的路径，规范化后仍需在根目录内（拒绝 `..` 与绝对路径），必须是文本扩展名（`.jar` / `.png` 等在读字节前就以 415 拒绝），且上限 1 MiB / 4000 行。
 - **信任模型** —— 面板可以读你在根目录框里填的任何目录，所以它的权限和 DSH 进程的账号一样大。这是刻意的：指到一个大源码树正是它的用途；但它不能写。
-- **持久化内容** —— 只有上面的索引缓存（Windows 在 `%LOCALAPPDATA%\dsh-idea-falsh\index`，其它平台在 `$XDG_CACHE_HOME` 或 `~/.cache`）。
+- **持久化内容** —— 只有上面的索引缓存（Windows 在 `%LOCALAPPDATA%\dsh-idea-plugin\index`，其它平台在 `$XDG_CACHE_HOME` 或 `~/.cache`）。
 
 ## 限制
 
@@ -222,17 +251,17 @@ cd dsh-idea-falsh && npm pack        # 生成 dsh-idea-falsh-1.0.0.tgz
 | 显示「不是 Git 仓库」 | 把根目录指到仓库内的目录。 |
 | 第一次搜索很慢 | 首次索引要解析所有文件（约 1.4 MB/s），之后启动读缓存不到 1 秒。 |
 | 找不到预期的类 | 检查面板根目录：它一次只索引一个工程，指到包含该类的模块。 |
-| 想彻底重来 | 停掉 DSH，删除 `%LOCALAPPDATA%\dsh-idea-falsh\index`（或对应缓存路径），重启。 |
+| 想彻底重来 | 停掉 DSH，删除 `%LOCALAPPDATA%\dsh-idea-plugin\index`（或对应缓存路径），重启。 |
 
 ## 卸载
 
-设置 → 插件 → `dsh-idea-falsh` → **停止并移除**，然后刷新页面。手工方式：在 profile 里 `pnpm remove dsh-idea-falsh`，删掉 `dsh.profile.bundles` 里的那一行，重启。之后可以删除索引缓存目录。
+设置 → 插件 → `dsh-idea-plugin` → **停止并移除**，然后刷新页面。手工方式：在 profile 里 `pnpm remove dsh-idea-plugin`，删掉 `dsh.profile.bundles` 里的那一行，重启。之后可以删除索引缓存目录。
 
 ## 开发
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
-cd dsh-idea-falsh
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+cd dsh-idea-plugin
 npm install            # 只有 java-parser
 npm test               # 三套离线自测：宿主半、浏览器半、快捷键
 npm run lint           # 对每个入口跑 node --check

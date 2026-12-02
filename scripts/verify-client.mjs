@@ -196,7 +196,7 @@ const replies = {
   },
 }
 globalThis.fetch = async (url, init) => {
-  const path = String(url).slice(String(url).indexOf('/dsh-idea-falsh/api') + '/dsh-idea-falsh/api'.length)
+  const path = String(url).slice(String(url).indexOf('/dsh-idea-plugin/api') + '/dsh-idea-plugin/api'.length)
   let body = null
   try { body = init && init.body ? JSON.parse(init.body) : null } catch { body = null }
   record.requests.push({ path, body })
@@ -280,7 +280,7 @@ function text(node) {
   return list.map((child) => text(child)).join(' ')
 }
 
-check('the bundle registers under the package name', loaded !== null && loaded.id === 'dsh-idea-falsh', loaded && loaded.id)
+check('the bundle registers under the package name', loaded !== null && loaded.id === 'dsh-idea-plugin', loaded && loaded.id)
 const bundle = loaded ? loaded.exports : {}
 check('the bundle exposes inject and apply', Array.isArray(bundle.inject) && typeof bundle.apply === 'function')
 check(
@@ -323,20 +323,20 @@ bundle.apply(ctx)
 
 const searchTab = record.tabs.find((definition) => definition.kind === 'idea-search')
 const fileTab = record.tabs.find((definition) => definition.kind === 'idea-file')
-const panelBody = record.bodies.find((entry) => entry.options.key === 'dsh-idea-falsh')
-const fileBody = record.bodies.find((entry) => entry.options.key === 'dsh-idea-falsh-file')
-const fileTitle = record.titles.find((entry) => entry.options.key === 'dsh-idea-falsh-file')
+const panelBody = record.bodies.find((entry) => entry.options.key === 'dsh-idea-plugin')
+const fileBody = record.bodies.find((entry) => entry.options.key === 'dsh-idea-plugin-file')
+const fileTitle = record.titles.find((entry) => entry.options.key === 'dsh-idea-plugin-file')
 
-check('apply registers the dictionaries', record.locale !== null && record.locale.ns === 'dsh-idea-falsh')
+check('apply registers the dictionaries', record.locale !== null && record.locale.ns === 'dsh-idea-plugin')
 check('apply registers the tab type', searchTab !== undefined && searchTab.kind === 'idea-search', searchTab && searchTab.kind)
-check('the tab type is keyed by the package name', searchTab !== undefined && searchTab.id === 'dsh-idea-falsh')
+check('the tab type is keyed by the package name', searchTab !== undefined && searchTab.id === 'dsh-idea-plugin')
 check('the guide entry carries the translated title', searchTab !== undefined && searchTab.guide[0].title() === 't:tab')
 check('the panel body lands on the right slot', panelBody !== undefined)
-check('the body key matches the tab type id', panelBody !== undefined && panelBody.options.key === 'dsh-idea-falsh')
+check('the body key matches the tab type id', panelBody !== undefined && panelBody.options.key === 'dsh-idea-plugin')
 check('a file tab type exists and is one-per-open', fileTab !== undefined && fileTab.multiple === true && fileTab.kind === 'idea-file', JSON.stringify(fileTab))
 check('the file body is registered', fileBody !== undefined && fileBody.options.name === 'sidebar.right.pane.tab')
 check('the file title seat is registered', fileTitle !== undefined && fileTitle.options.name === 'sidebar.right.pane.tab.title', JSON.stringify(fileTitle && fileTitle.options))
-check('Ctrl+Shift+N is registered as a command', record.shortcuts !== null && record.shortcuts.id === 'dsh-idea-falsh.search', record.shortcuts && record.shortcuts.id)
+check('Ctrl+Shift+N is registered as a command', record.shortcuts !== null && record.shortcuts.id === 'dsh-idea-plugin.search', record.shortcuts && record.shortcuts.id)
 check(
   'Ctrl+Shift+N opens the panel and focuses search',
   record.shortcuts !== null && (() => {

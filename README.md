@@ -1,4 +1,4 @@
-# dsh-idea-falsh
+# dsh-idea-plugin
 
 **IDEA-style class and file search, plus a read-only Git explorer, in the
 [DeepSeek Harness](https://github.com/deepseek-ai) right sidebar.**
@@ -10,8 +10,8 @@ indexes your Java sources in the background, searches them the way IDEA's *symbo
 chooser* does, and shows a file's diff without leaving the conversation.
 
 - **Project-wide class search** — type a class name, a package fragment, a path
-  fragment, or a camel-hump abbreviation (`BEB`, `dewu/order`,
-  `DeWu-BusinessGetOrder`, `polyapibase.BaseEtsyBusiness`). Results are ranked,
+  fragment, or a camel-hump abbreviation (`COS`, `shop/order`,
+  `Shop-CommerceOrder`, `billing.CommerceOrderService`). Results are ranked,
   paged, and filterable by declaration type (class / interface / enum /
   annotation).
 - **Preview before you commit** — one click shows the declaration in a pane next
@@ -44,15 +44,15 @@ flowchart LR
   end
 
   subgraph Host["Host half: lib/, runs inside DSH"]
-    API["POST /dsh-idea-falsh/api/*<br/>fence -> route -> JSON"]
+    API["POST /dsh-idea-plugin/api/*<br/>fence -> route -> JSON"]
     Idx["indexer.js<br/>parse, cache, watch, rank"]
     Git["git.js<br/>execFile, read-only argv"]
     Env["preflight.js<br/>what this install is missing"]
   end
 
-  Cache[("index cache<br/>%LOCALAPPDATA%/dsh-idea-falsh/index")]
+  Cache[("index cache<br/>%LOCALAPPDATA%/dsh-idea-plugin/index")]
   Src[(".java and any other file<br/>under the panel root")]
-  GitBin["git on PATH"]
+  GitBin["git, located automatically"]
 
   Panel -- "fetch, same origin" --> API
   FileTab -- "fetch, same origin" --> API
@@ -75,7 +75,7 @@ sequenceDiagram
   participant I as Indexer
   participant D as Cache
 
-  U->>P: type "DeWu-BusinessGetOrder"
+  U->>P: type "Shop-CommerceOrder"
   P->>H: POST /index/search {query, offset, limit, kinds}
   H->>I: search(root, query, paging)
   I->>D: load snapshot (once per root)
@@ -123,8 +123,50 @@ with it, and class parsing needs no JDK.
 |---|---|
 | DeepSeek Harness | desktop build with the right sidebar (`dsh-client-ui-sidebar-right`), 0.2.x |
 | Node.js | 22 or newer (the Host's own runtime is used) |
-| Git | on `PATH`, only needed for the Git view |
+| Git | any edition; the plugin locates it itself, only the Git view needs it |
 | Java | **not** required; Java parsing is bundled |
+
+The plugin row and the sidebar tab show the name **`dsh-idea-plugin`**, the
+same as the npm package, so there is nothing to map between the install and the
+UI.
+
+### Where `git` comes from
+
+A GUI host does not always inherit the `PATH` your terminal has: Git for Windows
+may be installed without touching `PATH`, a desktop app started from a shortcut
+can carry a stale environment, and on macOS the Xcode command line tools live
+outside `/usr/bin`. Rather than believing one environment variable, the plugin
+resolves the executable in four steps and stops at the first hit:
+
+1. the row's config `gitPath` (`cordis.patch.yml`, see
+   [Configuration](#configuration));
+2. the `DSH_IDEA_GIT` environment variable;
+3. every directory on the host's `PATH`, in order;
+4. the usual install folders of the platform — `%ProgramFiles%\Git\cmd`,
+   `%LOCALAPPDATA%\Programs\Git\cmd`, the git bundled with GitHub Desktop,
+   Chocolatey, Scoop, `/opt/homebrew/bin`, `/usr/local/bin`,
+   `/Applications/Xcode.app/.../usr/bin`, and so on.
+
+The resolved absolute path is memoised, and a stale one (git moved or was
+uninstalled between calls) is re-discovered once before the command fails. The
+environment check shows the path it found, so "but git works in my terminal" is
+answerable from the panel.
+
+### Configuration
+
+The plugin reads two optional strings from its row config:
+
+```yaml
+- id: dsh-idea-plugin
+  name: "dsh-idea-plugin"
+  config:
+    gitPath: "C:/Program Files/Git/cmd/git.exe"
+```
+
+| Key | Meaning |
+|---|---|
+| `gitPath` | absolute path of the `git` executable to use, ahead of every other lookup |
+| `DSH_IDEA_GIT` (env) | same thing for CI or an environment where editing the profile is awkward |
 
 ### Environment check
 
@@ -133,7 +175,9 @@ The panel asks the host what the install is missing as soon as it opens
 actually wrong:
 
 - the parser is missing, so class search falls back to a regex scan;
-- `git` is not on `PATH`, so the Git view is disabled (search is unaffected);
+- `git` cannot be found on `PATH` or in the platform's usual install folders, so
+  the Git view is disabled (search is unaffected); pin it with `gitPath` or
+  `DSH_IDEA_GIT` if it lives somewhere unusual;
 - the cache directory is not writable, so the index rebuilds on every start;
 - a Host service (`fs`, `webServer`, `connection`) is absent.
 
@@ -156,29 +200,29 @@ The plugin is a Cordis *bundle*: a host half (`lib/index.js`) plus a browser hal
 
 1. Open **Settings -> Plugins** in DSH.
 2. Choose **install a third-party plugin -> from a local directory**.
-3. Point it at your clone of this repository, e.g. `~/projects/dsh-idea-falsh`.
+3. Point it at your clone of this repository, e.g. `~/projects/dsh-idea-plugin`.
 4. Enable it, then reload the page (**menu -> Reload page**; the desktop window
    does not respond to `F5`).
 
 ### 2. Link it into a profile by hand
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
 cd ~/.dsh/profiles/desktop            # your profile directory
-pnpm add link:$HOME/projects/dsh-idea-falsh
+pnpm add link:$HOME/projects/dsh-idea-plugin
 ```
 
-Then add `"dsh-idea-falsh"` to the `dsh.profile.bundles` array in that profile's
+Then add `"dsh-idea-plugin"` to the `dsh.profile.bundles` array in that profile's
 `package.json` (anywhere in the array) and restart DSH.
 
 ### 3. From a packed tarball
 
 ```bash
-cd dsh-idea-falsh && npm pack        # produces dsh-idea-falsh-1.0.0.tgz
+cd dsh-idea-plugin && npm pack        # produces dsh-idea-plugin-1.0.0.tgz
 ```
 
 Install that tarball through the plugin manager's "from a file" option, or with
-`pnpm add file:./dsh-idea-falsh-1.0.0.tgz` plus the same `dsh.profile.bundles`
+`pnpm add file:./dsh-idea-plugin-1.0.0.tgz` plus the same `dsh.profile.bundles`
 entry as above.
 
 ## Usage
@@ -196,11 +240,11 @@ Type into the box. Matching is project-wide and ignores separators:
 
 | You type | It finds |
 |---|---|
-| `BaseEtsyBusiness` | the class with that name (exact match ranks first) |
-| `dewu/order` | every declaration under a `dewu/order` package path |
-| `DeWu-BusinessGetOrder` | `BusinessGetOrder` under `.../dewu/...` |
-| `BEB` | camel-hump initials |
-| `polyapibase.BaseEtsyBusiness` | fully qualified input |
+| `CommerceOrderService` | the class with that name (exact match ranks first) |
+| `shop/order` | every declaration under a `shop/order` package path |
+| `Shop-CommerceOrder` | `CommerceOrder` under `.../shop/...` |
+| `COS` | camel-hump initials |
+| `billing.CommerceOrderService` | fully qualified input |
 
 `Up` / `Down` move the selection, **single click previews** the declaration on the
 right, **double click / `Enter` / right-click -> Open in tab** opens the file. The
@@ -278,7 +322,7 @@ view does not re-walk a large tree.
   so it is as powerful as the account DSH runs as. That is deliberate: pointing it
   at a large source tree is the whole point. It cannot write.
 - **What it stores** — the index caches above
-  (`%LOCALAPPDATA%\dsh-idea-falsh\index` on Windows, `$XDG_CACHE_HOME` or
+  (`%LOCALAPPDATA%\dsh-idea-plugin\index` on Windows, `$XDG_CACHE_HOME` or
   `~/.cache` elsewhere) and nothing else.
 
 ## Limitations
@@ -302,20 +346,20 @@ view does not re-walk a large tree.
 | Search is slow the first time | The first index build parses every file (about 1.4 MB/s). Later starts load the cache in under a second. |
 | A class you expect is missing | Check the panel's root: it indexes one project at a time. Point it at the module that contains the class. |
 | An environment warning appears | The banner names the check and the command that fixes it; see [Environment check](#environment-check). |
-| Want a clean slate | Stop DSH, delete `%LOCALAPPDATA%\dsh-idea-falsh\index` (or the equivalent cache path), restart. |
+| Want a clean slate | Stop DSH, delete `%LOCALAPPDATA%\dsh-idea-plugin\index` (or the equivalent cache path), restart. |
 
 ## Uninstall
 
-Settings -> Plugins -> `dsh-idea-falsh` -> **Stop and remove**, then reload the
-page. By hand: `pnpm remove dsh-idea-falsh` in the profile, delete the
-`"dsh-idea-falsh"` entry from `dsh.profile.bundles`, and restart. The index cache
+Settings -> Plugins -> `dsh-idea-plugin` -> **Stop and remove**, then reload the
+page. By hand: `pnpm remove dsh-idea-plugin` in the profile, delete the
+`"dsh-idea-plugin"` entry from `dsh.profile.bundles`, and restart. The index cache
 directory can be deleted afterwards.
 
 ## Development
 
 ```bash
-git clone https://github.com/aMazingSakura0521/dsh-idea-falsh.git
-cd dsh-idea-falsh
+git clone https://github.com/aMazingSakura0521/dsh-idea-plugin.git
+cd dsh-idea-plugin
 npm install            # java-parser only
 npm test               # three offline suites: host, browser half, shortcuts
 npm run lint           # node --check on every entry point

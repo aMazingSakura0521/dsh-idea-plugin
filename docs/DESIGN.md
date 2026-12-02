@@ -75,7 +75,7 @@ chooser that returns 50 overloads is worse than none.
 
 ## Matching
 
-A user typing `DeWu-BusinessGetOrder` means "the `BusinessGetOrder` under a dewu
+A user typing `Shop-CommerceOrder` means "the `CommerceOrder` under a shop
 path". Plain substring matching cannot express that, so `scoreMatch` scores in
 layers and returns the best:
 
@@ -92,8 +92,8 @@ layers and returns the best:
 | FQN / path contains | 400 / 380 |
 
 Path-qualified input is handled by treating the query as tokens and requiring them
-in order across `name + fqcn + path`, which is why `dewu/order`,
-`DeWu-BusinessGetOrder`, and `dewu getorder` all resolve.
+in order across `name + fqcn + path`, which is why `shop/order`,
+`Shop-CommerceOrder`, and `shop commerceorder` all resolve.
 
 File search is a separate, cheaper matcher (`scoreFileMatch`) with a gate in front:
 the first query character must appear in the compacted path, so typing does not
@@ -101,11 +101,22 @@ cost a full scan of 400,000 entries.
 
 ## The Git half
 
-Read-only by construction: `execFile('git', argv)` with a fixed argv array, no
+Read-only by construction: `execFile(gitBinary, argv)` with a fixed argv array, no
 shell, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, and only `rev-parse`,
 `status`, `log`, `diff`. Status uses `--porcelain=v2 --branch
 --untracked-files=all` so a brand-new directory lists its files instead of
 collapsing into one `dir/` row — the panel needs the file, not the folder.
+
+`gitBinary` comes from `lib/executables.js`, which resolves the program rather
+than trusting `PATH`: the row config `gitPath`, then `DSH_IDEA_GIT`, then every
+`PATH` directory, then the platform's install folders (Git for Windows, GitHub
+Desktop's bundled git, Chocolatey, Scoop, Homebrew, MacPorts, Xcode command line
+tools, Nix profiles). A GUI host frequently has a `PATH` that predates the Git
+install, and "it works in my terminal" is not a diagnosis — so the plan is
+ordered, the first hit is memoised, and a stale hit (binary moved or uninstalled)
+triggers one cache clear before the command is reported as missing. The same
+resolver feeds the environment check, which is why the panel can print the
+absolute path it chose.
 
 Grouping is computed in the browser from the flat change list: *Directory* folds
 chains of single-child directories into one row (so `src/main/java/com/….` is one

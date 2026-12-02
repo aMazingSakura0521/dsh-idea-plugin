@@ -1,8 +1,8 @@
 /**
- * dsh-idea-falsh browser half.
+ * dsh-idea-plugin browser half.
  *
  * Registers one right-sidebar tab type (`idea-search`) with a guide entry, and
- * the panel body that talks to the host half over `/dsh-idea-falsh/api`.
+ * the panel body that talks to the host half over `/dsh-idea-plugin/api`.
  *
  * Framework contract used here:
  * - A client bundle registers a lazy factory whose id equals the package name.
@@ -18,17 +18,17 @@
  * file region, and shows Git state. Nothing here writes to the workspace.
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-idea-falsh',
+  id: 'dsh-idea-plugin',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
-    const NS = 'dsh-idea-falsh'
+    const NS = 'dsh-idea-plugin'
     const KIND = 'idea-search'
     /** One tab per opened file: `multiple` pages need their own kind + id. */
     const FILE_KIND = 'idea-file'
-    const FILE_ID = 'dsh-idea-falsh-file'
-    const API = '/dsh-idea-falsh/api'
+    const FILE_ID = 'dsh-idea-plugin-file'
+    const API = '/dsh-idea-plugin/api'
     /** How long typing must pause before a query is sent. */
     const DEBOUNCE_MS = 220
     /** How often to re-ask while the host is still building the index. */
@@ -185,7 +185,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Prefix every console line so a DSH log can be filtered by plugin. */
-    const LOG = '[dsh-idea-falsh]'
+    const LOG = '[dsh-idea-plugin]'
 
     /**
      * Report a failed registration or render. The panel has no other error
@@ -2595,7 +2595,7 @@ window.__ModuleLoader__.load({
           translate = ctx.locale.bind(NS)
           ctx.effect(() => ctx.locale.register(NS, {
             zh: {
-              tab: '类检索',
+              tab: 'dsh-idea-plugin',
               guide: '按名称检索 Java 类',
               searchTab: '类检索',
               filesTab: '文件',
@@ -2604,7 +2604,7 @@ window.__ModuleLoader__.load({
               emptyFileTitle: '按文件名检索',
               noFiles: '没有匹配的文件',
               gitTab: 'Git',
-              searchPlaceholder: '输入类名，如 OrderService / DeWu-BusinessGetOrder',
+              searchPlaceholder: '输入类名，如 OrderService / Shop-CommerceOrder',
               searchHint: '支持类名、包名/路径片段与驼峰缩写，用 - 或 / 组合（Ctrl+Shift+N 打开）',
               commandSearch: '检索 Java 类',
               clear: '清空',
@@ -2681,8 +2681,9 @@ window.__ModuleLoader__.load({
               env_service_connection: '缺少连接鉴权服务，所有请求都会被拒绝。',
               env_cache: '索引缓存可写：{dir}',
               env_cache_broken: '索引缓存不可写（{reason}），每次启动都要重建索引。',
-              env_git: '{version}',
-              env_git_missing: 'PATH 里找不到 git，Git 视图不可用（类检索与文件搜索不受影响）。',
+              env_git: '{version} · {path}',
+              env_git_broken: '找到了 {path}，但执行失败，Git 视图不可用。',
+              env_git_missing: '未找到 git：PATH 与常见安装目录都没查到（共查 {searched} 处），Git 视图不可用，类检索与文件搜索不受影响。可在插件配置里填 gitPath，或设置环境变量 DSH_IDEA_GIT。',
               env_watch: '文件改动会被实时捕获。',
               env_watch_poll: '当前平台不支持递归监听，改动每 {seconds} 秒轮询一次。',
               filterAll: '全部',
@@ -2711,7 +2712,7 @@ window.__ModuleLoader__.load({
               emptyFileTitle: 'Go to file',
               noFiles: 'No matching files',
               gitTab: 'Git',
-              searchPlaceholder: 'Type a class name, e.g. OrderService / DeWu-BusinessGetOrder',
+              searchPlaceholder: 'Type a class name, e.g. OrderService / Shop-CommerceOrder',
               searchHint: 'Name, package/path fragment or camel-case initials; combine with - or / (Ctrl+Shift+N opens)',
               commandSearch: 'Search Java classes',
               clear: 'Clear',
@@ -2788,8 +2789,9 @@ window.__ModuleLoader__.load({
               env_service_connection: 'The connection service is missing, so every request is refused.',
               env_cache: 'Index cache is writable at {dir}.',
               env_cache_broken: 'Index cache is not writable ({reason}); the index rebuilds on every start.',
-              env_git: '{version}',
-              env_git_missing: 'git is not on PATH, so the Git view is unavailable (class and file search still work).',
+              env_git: '{version} · {path}',
+              env_git_broken: 'git was found at {path} but could not be run, so the Git view is unavailable.',
+              env_git_missing: 'git was not found on PATH or in the usual install folders ({searched} places searched), so the Git view is unavailable (class and file search still work). Pin it with the plugin config gitPath or DSH_IDEA_GIT.',
               env_watch: 'File changes are picked up live.',
               env_watch_poll: 'This platform cannot watch recursively; changes are picked up every {seconds} s.',
               filterAll: 'All',
@@ -2808,14 +2810,14 @@ window.__ModuleLoader__.load({
               pageSize: 'Page size',
               pageSizeOption: '{n} per page',
             },
-          }), 'dsh-idea-falsh: locale')
+          }), 'dsh-idea-plugin: locale')
         } catch (cause) {
           report('locale', cause)
         }
 
         try {
           ctx.effect(() => ctx.sidebarRightTabs.register({
-            id: 'dsh-idea-falsh',
+            id: 'dsh-idea-plugin',
             kind: KIND,
             priority: 'extension',
             title: () => translate('tab'),
@@ -2827,7 +2829,7 @@ window.__ModuleLoader__.load({
                 description: () => translate('guide'),
               },
             ],
-          }), 'dsh-idea-falsh: tab type')
+          }), 'dsh-idea-plugin: tab type')
         } catch (cause) {
           report('tabType', cause)
         }
@@ -2835,9 +2837,9 @@ window.__ModuleLoader__.load({
         try {
           ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
             name: 'sidebar.right.pane.tab',
-            key: 'dsh-idea-falsh',
+            key: 'dsh-idea-plugin',
             locale: NS,
-          }, IdeaPanel)), 'dsh-idea-falsh: panel body')
+          }, IdeaPanel)), 'dsh-idea-plugin: panel body')
         } catch (cause) {
           report('body', cause)
         }
@@ -2845,7 +2847,7 @@ window.__ModuleLoader__.load({
         // One tab per opened file: `multiple` gives every open a fresh address,
         // and the title seat below replaces the static title with the file name.
         try {
-          ctx.effect(() => ctx.sidebarRightTabs.register(fileDefinition(translate)), 'dsh-idea-falsh: file type')
+          ctx.effect(() => ctx.sidebarRightTabs.register(fileDefinition(translate)), 'dsh-idea-plugin: file type')
         } catch (cause) {
           report('fileType', cause)
         }
@@ -2855,7 +2857,7 @@ window.__ModuleLoader__.load({
             name: 'sidebar.right.pane.tab',
             key: FILE_ID,
             locale: NS,
-          }, FileView)), 'dsh-idea-falsh: file body')
+          }, FileView)), 'dsh-idea-plugin: file body')
         } catch (cause) {
           report('fileBody', cause)
         }
@@ -2864,7 +2866,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
             name: 'sidebar.right.pane.tab.title',
             key: FILE_ID,
-          }, FileTitle)), 'dsh-idea-falsh: file title')
+          }, FileTitle)), 'dsh-idea-plugin: file title')
         } catch (cause) {
           report('fileTitle', cause)
         }
@@ -2876,7 +2878,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           try {
             const registration = ctx.shortcuts.register({
-              id: 'dsh-idea-falsh.search',
+              id: 'dsh-idea-plugin.search',
               label: () => translate('commandSearch'),
               aliases: ['class search', 'find class', 'idea search'],
               defaults: {
@@ -2905,7 +2907,7 @@ window.__ModuleLoader__.load({
             ctx.logger?.warn?.(`[${NS}] Ctrl+Shift+N is unavailable: ${String(cause?.message ?? cause)}`)
             return undefined
           }
-        }, 'dsh-idea-falsh: Ctrl+Shift+N')
+        }, 'dsh-idea-plugin: Ctrl+Shift+N')
 
       },
     }

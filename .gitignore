@@ -5,7 +5,7 @@ node_modules/
 .dsh/
 *.log
 *.tmp
-dsh-idea-falsh-client.*
+dsh-idea-plugin-client.*
 
 # Editor and OS noise
 .vscode/

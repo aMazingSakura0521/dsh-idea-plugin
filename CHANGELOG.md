@@ -6,8 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [1.0.0] — 2026-12-02
 
-First public release. The package ships as `dsh-idea-falsh` (renamed from
-`dsh-idea-plugin` before publication) with a code-search icon.
+First public release. The package ships as `dsh-idea-plugin` (renamed from
+`dsh-idea-plugin` before publication) with a code-search icon; the panel and the
+plugin row show that same name.
 
 ### Added
 
@@ -27,10 +28,16 @@ First public release. The package ships as `dsh-idea-falsh` (renamed from
   folding), or Maven/Gradle module, with expand/collapse all.
 - `Ctrl+Shift+N` to open the panel from anywhere.
 - Environment preflight (`POST /api/env/check`): the panel reports a missing
-  parser, a `git` that is not on `PATH`, an unwritable cache directory, or a
+  parser, a `git` that cannot be found, an unwritable cache directory, or a
   missing Host service, each with the command that fixes it. The same report is
   logged when the plugin is enabled. Nothing is installed automatically, and the
   plugin still loads (in regex mode) when `java-parser` is absent.
+- External programs are located deliberately instead of trusting `PATH`: a row
+  config `gitPath`, then `DSH_IDEA_GIT`, then every `PATH` directory, then the
+  platform's usual install folders (Git for Windows, GitHub Desktop, Chocolatey,
+  Scoop, Homebrew, Xcode command line tools). The result is memoised and
+  re-discovered once if the binary has gone stale, and the environment check
+  shows the path it found.
 
 ### Security
 

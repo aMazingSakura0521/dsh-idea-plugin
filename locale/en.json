@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Idea",
+    "title": "dsh-idea-plugin",
     "description": "IDEA-style class and file search plus a read-only Git explorer in the right sidebar."
   }
 }

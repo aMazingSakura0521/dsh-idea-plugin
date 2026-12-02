@@ -1,6 +1,6 @@
-# dsh-idea-falsh bundle patch: mounts the host half of the plugin into a dsh
+# dsh-idea-plugin bundle patch: mounts the host half of the plugin into a dsh
 # profile composition. The browser half ships as `./client` and is picked up by
 # the `dsh.client` manifest section in package.json.
 - insert:
-    - id: dsh-idea-falsh
-      name: 'dsh-idea-falsh'
+    - id: dsh-idea-plugin
+      name: 'dsh-idea-plugin'
