@@ -276,11 +276,12 @@ cd dsh-idea-plugin && npm pack        # 生成 dsh-idea-plugin-1.0.0.tgz
 - **不写你的仓库** —— `git` 以 `execFile('git', argv)` 调用（无 shell），`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`，只用 `rev-parse` / `status` / `log` / `diff` 这些只读子命令。
 - **文件读取有围栏** —— 必须是**相对工作区根目录**的路径，规范化后仍需在根目录内（拒绝 `..` 与绝对路径），必须是文本扩展名（`.jar` / `.png` 等在读字节前就以 415 拒绝），且上限 1 MiB / 4000 行。
 - **信任模型** —— 面板可以读你在根目录框里填的任何目录，所以它的权限和 DSH 进程的账号一样大。这是刻意的：指到一个大源码树正是它的用途；但它不能写。
-- **持久化内容** —— 只有上面的索引缓存（Windows 在 `%LOCALAPPDATA%\dsh-idea-plugin\index`，其它平台在 `$XDG_CACHE_HOME` 或 `~/.cache`）。
+- **持久化内容** —— 只有上面的索引缓存与最近文件列表 `recent.json`（Windows 在 `%LOCALAPPDATA%\dsh-idea-plugin\index`，其它平台在 `$XDG_CACHE_HOME` 或 `~/.cache`）。
 
 ## 限制
 
 - 类检索目前只索引 **Java** 声明（`.java`）；文件检索覆盖所有文件。TypeScript / Python / C# 的声明索引属于后续工作。
+- 继承层级来自声明里的 `extends` / `implements` 子句，所以只知道工作区里有的类型：依赖里的父类型会显示「未能在工程里定位」，方法级的「查找覆写」没有实现（没有编译器符号表，跨类型匹配方法只能是猜测）。
 - 超过 1 MiB 或 4000 行的文件在查看器里会被截断。
 - 目录遍历在 40 万个文件处停止，面板会给出提示。
 - 索引依赖 `fs.watch`：Windows 与 macOS 支持递归，Linux 上 Node 不支持，会退化为轮询。

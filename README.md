@@ -396,14 +396,18 @@ view does not re-walk a large tree.
 - **Trust model** — the panel can read any directory you type into its root box,
   so it is as powerful as the account DSH runs as. That is deliberate: pointing it
   at a large source tree is the whole point. It cannot write.
-- **What it stores** — the index caches above
-  (`%LOCALAPPDATA%\dsh-idea-plugin\index` on Windows, `$XDG_CACHE_HOME` or
-  `~/.cache` elsewhere) and nothing else.
+- **What it stores** — the index caches above and the recent-files list
+  (`recent.json` beside them) in `%LOCALAPPDATA%\dsh-idea-plugin\index` on Windows,
+  `$XDG_CACHE_HOME` or `~/.cache` elsewhere — and nothing else.
 
 ## Limitations
 
 - **Java declarations only** for class search (`.java`). File search covers every
   file; TypeScript / Python / C# declaration indexing is future work.
+- The hierarchy is built from declared `extends`/`implements` clauses, so it knows
+  the types your workspace contains. A supertype from a dependency is shown as
+  "not found in the workspace", and method-level *find overrides* is not offered
+  (without a compiler's symbol table, matching methods across types would guess).
 - Files above 1 MiB or 4,000 lines are truncated in the viewer.
 - The directory walk stops at 400,000 files and the panel says so.
 - Indexing uses `fs.watch`, which is recursive on Windows and macOS; on Linux
