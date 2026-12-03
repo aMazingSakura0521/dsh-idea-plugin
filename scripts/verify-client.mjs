@@ -98,12 +98,34 @@ globalThis.window = {
     },
   },
 }
+/** Nodes the plugin appended to the fake `document.head` (the scroll skin). */
+const headChildren = []
 globalThis.document = {
   addEventListener() {},
   removeEventListener() {},
   querySelector() { return null },
   querySelectorAll() { return [] },
-  createElement() { return { style: {}, select() {}, remove() {}, appendChild() {}, focus() {} } },
+  createElement() {
+    return {
+      style: {},
+      select() {},
+      remove() {},
+      appendChild() {},
+      focus() {},
+      attributes: {},
+      textContent: '',
+      setAttribute(name, value) { this.attributes[name] = value; this[name] = value },
+    }
+  },
+  head: {
+    appendChild(node) { headChildren.push(node); node.parentNode = this; return node },
+    removeChild(node) {
+      const at = headChildren.indexOf(node)
+      if (at >= 0) headChildren.splice(at, 1)
+      node.parentNode = null
+      return node
+    },
+  },
   body: { appendChild() {}, removeChild() {} },
   execCommand() { return true },
 }
@@ -358,7 +380,7 @@ check(
 )
 
 // A recording context: every registration is captured, effects run immediately.
-const record = { locale: null, tabs: [], bodies: [], titles: [], shortcuts: null, shortcutList: [], effects: [], opened: [], requests: [], previewReplies: [] }
+const record = { locale: null, tabs: [], bodies: [], titles: [], shortcuts: null, shortcutList: [], effects: [], disposers: {}, opened: [], requests: [], previewReplies: [] }
 const locale = {
   register(ns, dictionaries) { record.locale = { ns, dictionaries }; return () => {} },
   bind() { return (key) => `t:${key}` },
@@ -366,7 +388,14 @@ const locale = {
 const ctx = {
   locale,
   logger: { warn() {}, info() {} },
-  effect(register, label) { record.effects.push(label); return register() },
+  effect(register, label) {
+    record.effects.push(label)
+    const dispose = register()
+    // Keep the function disposers so a check can prove something really leaves the
+    // document (the scroll skin) rather than only being registered.
+    if (typeof dispose === 'function') record.disposers[label] = dispose
+    return dispose
+  },
   sidebarRightTabs: {
     register(definition) { record.tabs.push(definition); return () => {} },
   },
@@ -431,7 +460,39 @@ check(
   })(),
   JSON.stringify(record.opened),
 )
-check('every registration is disposable', record.effects.length === 13, JSON.stringify(record.effects))
+check('every registration is disposable', record.effects.length === 14, JSON.stringify(record.effects))
+
+// The scrollbar skin: it must reach the document (inline styles cannot express
+// `::-webkit-scrollbar`), cover both axes, stay scoped to our own class, and leave
+// again on dispose — enabling and disabling the plugin repeatedly must not stack
+// copies of the sheet.
+const skin = headChildren.filter((node) => node['data-dsh-idea-plugin'] === 'scroll')
+check(
+  'the scrollbar skin is injected once into the document head',
+  skin.length === 1 && /::-webkit-scrollbar-thumb/.test(String(skin[0] && skin[0].textContent)),
+  JSON.stringify(headChildren.length),
+)
+check(
+  'the skin widens both bars and stays scoped to the plugin',
+  skin.length === 1
+    && /\.dsh-idea-scroll\.dsh-idea-scroll::-webkit-scrollbar\{width:12px;height:12px\}/.test(String(skin[0].textContent))
+    && /\.dsh-idea-scroll\{scrollbar-gutter:stable/.test(String(skin[0].textContent))
+    && !/(^|\})\s*::-webkit-scrollbar/.test(String(skin[0].textContent)),
+  skin.length === 1 ? String(skin[0].textContent).slice(0, 120) : 'no sheet',
+)
+// A dropped brace silently disables every rule after it, and no browser reports it.
+check(
+  'the skin is balanced CSS',
+  skin.length === 1
+    && String(skin[0].textContent).split('{').length === String(skin[0].textContent).split('}').length,
+  skin.length === 1 ? `${String(skin[0].textContent).split('{').length - 1} blocks` : 'no sheet',
+)
+const disposeSkin = record.disposers['dsh-idea-plugin: scroll skin']
+check('the scroll skin is disposed with the plugin', typeof disposeSkin === 'function', typeof disposeSkin)
+if (typeof disposeSkin === 'function') {
+  disposeSkin()
+  check('disposing the skin takes the element out of the head', headChildren.length === 0, String(headChildren.length))
+}
 
 const recentCommand = record.shortcutList.find((command) => command.id === 'dsh-idea-plugin.recent')
 check('Ctrl+E is registered as its own command', recentCommand !== undefined && recentCommand.id === 'dsh-idea-plugin.recent', JSON.stringify(record.shortcutList.map((command) => command.id)))
@@ -599,6 +660,31 @@ check(
   'the file tab renders the code once the reply lands',
   fileView.error === '' && text(fileView.node).includes('public class Hello'),
   text(fileView.node).slice(0, 120),
+)
+
+// Readability of the code reader: primary label colour (the theme's own "black"),
+// a solid weight, the code font, and the class that gives the region its visible
+// scrollbars. The sheet itself is checked above; this is the half React owns.
+const codeScroll = nodes(fileView.node).find((candidate) => candidate.props && candidate.props['data-idea-code'] === '1')
+const codeRow = nodes(fileView.node).find((candidate) => candidate.props && candidate.props.className === 'dsh-idea-code-row')
+const codeSpan = codeRow === undefined
+  ? undefined
+  : nodes(codeRow).find((candidate) => String(candidate.props && candidate.props.style && candidate.props.style.color) === 'var(--dsw-alias-label-primary, inherit)')
+check(
+  'the code reader uses the primary text colour and a solid weight',
+  codeSpan !== undefined
+    && codeSpan.props.style.fontWeight === undefined
+    && String(codeScroll && codeScroll.props.style.fontWeight) === '600'
+    && /JetBrains Mono/.test(String(codeScroll && codeScroll.props.style.fontFamily)),
+  JSON.stringify({ weight: codeScroll && codeScroll.props.style.fontWeight, colour: codeSpan && codeSpan.props.style.color }),
+)
+check(
+  'the code region carries the scroll class and scrolls both ways',
+  codeScroll !== undefined
+    && codeScroll.props.className === 'dsh-idea-scroll'
+    && codeScroll.props.style.overflowX === 'auto'
+    && codeScroll.props.style.overflowY === 'auto',
+  JSON.stringify(codeScroll && { className: codeScroll.props.className, style: codeScroll.props.style }),
 )
 
 const emptyFile = await mount(fileBody.Component, {
@@ -1126,6 +1212,35 @@ try {
 }
 check('a healthy environment shows no banner', envClean === false, 'banner rendered without issues')
 check('a broken environment names the issue and its fix', /t:envTitle/.test(envShown) && /winget install/.test(envShown) && /t:env_cache/.test(envShown), envShown.slice(-200))
+
+// Refusal path of the scroll skin: a host whose document has no `head` (an
+// embedded webview, an older shell) must keep a working panel instead of failing
+// at enable time. Last check on purpose — it re-applies the bundle, which rebinds
+// the module's own host context.
+const realHead = globalThis.document.head
+globalThis.document.head = undefined
+const headBefore = headChildren.length
+let headlessError = ''
+try {
+  bundle.apply({
+    locale: { register() { return () => {} }, bind() { return (key) => `t:${key}` } },
+    logger: { warn() {}, info() {} },
+    effect(register) { return register() },
+    sidebarRightTabs: { register() { return () => {} } },
+    sidebarRight: { openTab() {} },
+    shortcuts: { register() { return () => {} } },
+    slots: { inject(name, register) { return register() }, register() { return () => {} } },
+  })
+} catch (cause) {
+  headlessError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  globalThis.document.head = realHead
+}
+check(
+  'the scroll skin is optional when the host has no head',
+  headlessError === '' && headChildren.length === headBefore,
+  headlessError === '' ? `head grew by ${String(headChildren.length - headBefore)}` : headlessError,
+)
 
 if (failures.length > 0) {
   console.log(`\n${failures.length} check(s) failed`)

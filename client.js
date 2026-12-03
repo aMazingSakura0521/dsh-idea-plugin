@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
     /** How often to re-ask while the host is still building the index. */
     const BUILD_POLL_MS = 600
     /** Row height of the code viewer, in pixels (used to scroll to a line). */
-    const CODE_LINE_HEIGHT = 20
+    const CODE_LINE_HEIGHT = 22
     /** Page sizes the result list offers; the host accepts up to 500 per page. */
     const PAGE_SIZES = [50, 100, 200, 500]
     const DEFAULT_PAGE_SIZE = 100
@@ -383,6 +383,12 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
 
     const MONO = 'var(--ds-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace)'
+    /**
+     * The reading face for source code. A dedicated mono first (JetBrains Mono when
+     * the machine has it, which is what IDEA itself ships), then the host's mono
+     * variable, then the platform stack — never a proportional font for code.
+     */
+    const CODE_FONT = 'var(--ds-font-code, var(--ds-font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Courier New", monospace))'
     const BORDER = 'var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.20))'
     const LABEL = 'var(--dsw-alias-label-primary, inherit)'
     const LABEL_2 = 'var(--dsw-alias-label-secondary, rgba(200, 200, 200, 0.85))'
@@ -391,6 +397,44 @@ window.__ModuleLoader__.load({
     const ACTIVE = 'var(--dsw-alias-interactive-bg-active, rgba(127, 127, 127, 0.18))'
     const LAYER_1 = 'var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.06))'
     const LAYER_2 = 'var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.12))'
+
+    /**
+     * Class that opts an element into the plugin's own scrollbar skin. Only the
+     * plugin's scroll regions carry it, so the rest of the GUI keeps the host's
+     * bars untouched.
+     */
+    const SCROLL_CLASS = 'dsh-idea-scroll'
+
+    /**
+     * Scrollbar skin. Why it is a stylesheet and not inline styles: a bar is drawn
+     * by the browser through `::-webkit-scrollbar` pseudo-elements, which React
+     * cannot reach. Why it exists at all: the host's default bar is a thin overlay
+     * in a mid tone that hides the moment the pointer leaves — fine for a list of
+     * short labels, useless for the thing this panel is for, a 4000-line file in a
+     * narrow sidebar where the bottom bar is the only way to see the rest of a long
+     * line. So: a 12px lane that is always reserved (`scrollbar-gutter: stable`, no
+     * reflow when content grows), a faintly tinted track, a solid rounded thumb with
+     * a light border so it reads as a handle, and hover/active states that say the
+     * bar is grabbable. Colours are mid-grey at several opacities, which is legible
+     * on a light theme and on a dark one; `scrollbar-color` covers the engines that
+     * prefer the standard properties instead of the WebKit pseudo-elements.
+     */
+    const SCROLL_CSS = [
+      // Doubled class on the pseudo-elements: a host sheet that styles
+      // `::-webkit-scrollbar` globally has the same specificity as a single class,
+      // and document order would then decide. This wins regardless of order.
+      '.dsh-idea-scroll{scrollbar-gutter:stable;overscroll-behavior:contain}',
+      '.dsh-idea-scroll.dsh-idea-scroll::-webkit-scrollbar{width:12px;height:12px}',
+      '.dsh-idea-scroll.dsh-idea-scroll::-webkit-scrollbar-track{background:rgba(127,127,127,.16)}',
+      '.dsh-idea-scroll.dsh-idea-scroll::-webkit-scrollbar-thumb{background:rgba(127,127,127,.62);border-radius:6px;border:2px solid transparent;background-clip:content-box;min-height:36px;min-width:36px}',
+      '.dsh-idea-scroll.dsh-idea-scroll::-webkit-scrollbar-thumb:hover{background:rgba(127,127,127,.82);background-clip:content-box}',
+      '.dsh-idea-scroll.dsh-idea-scroll::-webkit-scrollbar-thumb:active{background:rgba(127,127,127,.95);background-clip:content-box}',
+      '.dsh-idea-scroll.dsh-idea-scroll::-webkit-scrollbar-corner{background:transparent}',
+      '.dsh-idea-scroll.dsh-idea-scroll::-webkit-scrollbar-button{display:none;width:0;height:0}',
+      '@supports not selector(::-webkit-scrollbar){.dsh-idea-scroll{scrollbar-width:thin;scrollbar-color:rgba(127,127,127,.62) rgba(127,127,127,.16)}}',
+      '.dsh-idea-code-row{transition:background-color .08s linear}',
+      '.dsh-idea-code-row:hover{background:rgba(127,127,127,.10)}',
+    ].join('\n')
 
     /** One tone per semantic state; the text token plus a tinted pill fill. */
     const TONES = {
@@ -974,18 +1018,32 @@ window.__ModuleLoader__.load({
         textAlign: 'right',
         color: LABEL_3,
         userSelect: 'none',
-        opacity: '0.75',
+        fontVariantNumeric: 'tabular-nums',
+        opacity: '0.9',
       },
-      previewText: { paddingRight: '12px', color: LABEL_2 },
+      previewText: {
+        paddingRight: '12px',
+        // Primary label, not the secondary one: the preview is source code, and
+        // 11.5px of washed-out grey is the fastest way to make it unreadable.
+        color: LABEL,
+        fontWeight: '600',
+      },
       codeScroll: {
         flex: '1 1 auto',
         minHeight: '0',
         maxHeight: '100%',
-        overflow: 'auto',
-        padding: '6px 0',
-        fontFamily: MONO,
-        fontSize: '11.5px',
+        overflowX: 'auto',
+        overflowY: 'auto',
+        padding: '8px 0 10px',
+        fontFamily: CODE_FONT,
+        fontSize: '12.5px',
+        // The whole file is text people read for a living, so: the theme's primary
+        // label colour (near-black on a light theme, full brightness on a dark one
+        // — a hard-coded black would vanish in dark mode), a solid 600 to stop 12px
+        // Java glyphs from looking washed out, and a roomier line for scanning.
+        fontWeight: '600',
         lineHeight: `${String(CODE_LINE_HEIGHT)}px`,
+        fontVariantLigatures: 'none',
       },
       codeRow: {
         display: 'flex',
@@ -999,14 +1057,18 @@ window.__ModuleLoader__.load({
       },
       codeNumber: {
         flex: '0 0 auto',
-        width: '42px',
-        paddingRight: '10px',
+        width: '46px',
+        paddingRight: '12px',
+        marginRight: '10px',
         textAlign: 'right',
         color: LABEL_3,
+        borderRight: `1px solid ${BORDER}`,
+        fontVariantNumeric: 'tabular-nums',
+        fontWeight: '500',
         userSelect: 'none',
-        opacity: '0.7',
+        opacity: '0.9',
       },
-      codeText: { paddingRight: '14px', color: LABEL_2 },
+      codeText: { paddingRight: '16px', color: LABEL },
       codeMarkerIdle: { flex: '0 0 auto', width: '2px' },
       codeMarker: { flex: '0 0 auto', width: '2px', background: 'var(--dsw-alias-state-warn-primary, #f5a524)' },
       codeMatchRow: { background: 'rgba(245, 165, 36, 0.08)' },
@@ -1092,7 +1154,7 @@ window.__ModuleLoader__.load({
       },
       previewBody: {
         flex: '1 1 auto', minHeight: '0', overflow: 'auto', padding: '4px 0 8px',
-        fontFamily: MONO, fontSize: '11.5px', lineHeight: '18px',
+        fontFamily: CODE_FONT, fontSize: '12px', lineHeight: '20px',
       },
       previewLine: { display: 'flex', alignItems: 'baseline', gap: '8px', padding: '0 8px', whiteSpace: 'pre' },
       previewLineHit: {
@@ -1398,7 +1460,7 @@ window.__ModuleLoader__.load({
             onClick: () => { props.onOpen(entry) },
           }, h(Icon, { name: 'arrow', size: 11 })),
         ),
-        h('div', { style: styles.previewBody },
+        h('div', { style: styles.previewBody, className: SCROLL_CLASS },
           ...(data.lines ?? []).map((line) => h('div', {
             key: line.number,
             style: { ...styles.previewLine, ...(line.number === declared ? styles.previewLineHit : null) },
@@ -2664,7 +2726,7 @@ window.__ModuleLoader__.load({
 
       const resultsPane = results.length === 0
         ? searchEmpty
-        : h('div', { style: styles.scroll },
+        : h('div', { style: styles.scroll, className: SCROLL_CLASS },
             h('div', { style: styles.list }, ...resultRows),
           )
 
@@ -2729,7 +2791,7 @@ window.__ModuleLoader__.load({
           h('div', { style: styles.resultsCol },
             fileResults.length === 0
               ? filesEmpty
-              : h('div', { style: styles.scroll }, h('div', { style: styles.list }, ...fileResultRows)),
+              : h('div', { style: styles.scroll, className: SCROLL_CLASS }, h('div', { style: styles.list }, ...fileResultRows)),
           ),
           h('div', { style: styles.previewCol },
             PreviewPane({ t, preview: filePreview, busy: filePreviewBusy, onOpen: () => { openFileHit(fileResults[fileActive]) } }),
@@ -2777,7 +2839,7 @@ window.__ModuleLoader__.load({
           h('div', { style: styles.resultsCol },
             recentShown.length === 0
               ? recentEmpty
-              : h('div', { style: styles.scroll }, h('div', { style: styles.list }, ...recentRows)),
+              : h('div', { style: styles.scroll, className: SCROLL_CLASS }, h('div', { style: styles.list }, ...recentRows)),
           ),
           h('div', { style: styles.previewCol },
             PreviewPane({ t, preview: recentPreview, busy: recentPreviewBusy, onOpen: () => { openRecent(recentShown[recentActive]) } }),
@@ -2843,7 +2905,7 @@ window.__ModuleLoader__.load({
           h('div', { style: styles.resultsCol },
             textFlat.length === 0
               ? textEmpty
-              : h('div', { style: styles.scroll }, h('div', { style: styles.list }, textNotice(), ...textRows)),
+              : h('div', { style: styles.scroll, className: SCROLL_CLASS }, h('div', { style: styles.list }, textNotice(), ...textRows)),
           ),
           h('div', { style: styles.previewCol },
             PreviewPane({ t, preview: textPreview, busy: textPreviewBusy, onOpen: () => { openTextMatch(textFlat[textActive]) } }),
@@ -2935,7 +2997,7 @@ window.__ModuleLoader__.load({
           h('div', { style: styles.resultsCol },
             everywhereGroups.length === 0
               ? everywhereEmpty
-              : h('div', { style: styles.scroll }, h('div', { style: styles.list }, ...everywhereRows)),
+              : h('div', { style: styles.scroll, className: SCROLL_CLASS }, h('div', { style: styles.list }, ...everywhereRows)),
           ),
           h('div', { style: styles.previewCol },
             PreviewPane({ t, preview: everywherePreview, busy: everywherePreviewBusy, onOpen: () => { openEverywhereRow(everywhereFlat[everywhereActive]) } }),
@@ -3013,7 +3075,7 @@ window.__ModuleLoader__.load({
               ? h('div', { style: styles.hint }, t('loadingDiff'))
               : diff === ''
                 ? h('div', { style: styles.hint }, diffNote === '' ? t('emptyDiff') : diffNote)
-                : h('div', { style: styles.diffBody },
+                : h('div', { style: styles.diffBody, className: SCROLL_CLASS },
                     ...diffRowsList.map((row, at) => h('div', {
                       key: at,
                       style: { ...styles.diffLine, ...diffLineStyle(row.kind) },
@@ -3226,7 +3288,7 @@ window.__ModuleLoader__.load({
               h('span', { style: styles.centeredTitle }, t('cleanTitle')),
               h('span', { style: styles.centeredText }, t('cleanText')),
             )
-          : h('div', { style: styles.scroll },
+          : h('div', { style: styles.scroll, className: SCROLL_CLASS },
               ...groups.filter((group) => group.items.length > 0).flatMap((group) => [
                 h('div', { key: `h:${group.key}`, style: styles.section },
                   h('span', { style: styles.sectionTitle }, group.title),
@@ -3718,13 +3780,16 @@ window.__ModuleLoader__.load({
           h('span', { style: styles.centeredText }, t('loadingCode')),
         )
       } else {
-        bodyNode = h('div', { style: styles.codeScroll, 'data-idea-code': '1' },
+        bodyNode = h('div', { style: styles.codeScroll, className: SCROLL_CLASS, 'data-idea-code': '1' },
           ...data.lines.map((row) => {
             const ranges = hitsByLine.get(row.number)
             const isActive = row.number === activeRow
             const base = row.number === hit ? { ...styles.codeRow, ...styles.codeHit } : styles.codeRow
             return h('div', {
               key: row.number,
+              // The hover tint comes from the sheet (inline styles cannot express
+              // `:hover`); a hit row keeps its own inline background regardless.
+              className: 'dsh-idea-code-row',
               ref: isActive ? activeRowRef : (row.number === hit ? hitRef : undefined),
               style: isActive ? { ...base, ...styles.codeMatchRow } : base,
               onContextMenu: (event) => { open(event, lineItems(row)) },
@@ -4006,7 +4071,7 @@ window.__ModuleLoader__.load({
         if (data.truncated === true) {
           sections.push(h('div', { key: 'truncated', style: styles.hint }, t('hierarchyTruncated')))
         }
-        bodyNode = h('div', { style: styles.scroll, 'data-idea-hierarchy': '1' }, ...sections)
+        bodyNode = h('div', { style: styles.scroll, className: SCROLL_CLASS, 'data-idea-hierarchy': '1' }, ...sections)
       }
 
       return h('div', { style: styles.root },
@@ -4042,6 +4107,30 @@ window.__ModuleLoader__.load({
       },
       apply(ctx) {
         hostContext = ctx
+
+        // The scrollbar skin (see `SCROLL_CSS`): one `<style>` element, scoped to
+        // `SCROLL_CLASS`, appended to the document head for as long as the plugin is
+        // enabled. It is decoration, not a requirement — a host whose document has
+        // no head still gets a working panel and the browser's default bars.
+        ctx.effect(() => {
+          if (typeof document === 'undefined' || document === null) return undefined
+          const head = document.head
+          if (head === null || head === undefined || typeof document.createElement !== 'function') return undefined
+          // A re-enable must not stack sheets: the disposer removes this one, but a
+          // host that disposed late could have left the previous copy behind.
+          const stale = typeof document.querySelector === 'function'
+            ? document.querySelector('style[data-dsh-idea-plugin="scroll"]')
+            : null
+          if (stale !== null && stale !== undefined && typeof stale.remove === 'function') stale.remove()
+          const style = document.createElement('style')
+          style.setAttribute('data-dsh-idea-plugin', 'scroll')
+          style.textContent = SCROLL_CSS
+          head.appendChild(style)
+          return () => {
+            if (style.parentNode !== null && style.parentNode !== undefined) style.parentNode.removeChild(style)
+          }
+        }, 'dsh-idea-plugin: scroll skin')
+
         let translate
         try {
           translate = ctx.locale.bind(NS)

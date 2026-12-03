@@ -375,6 +375,17 @@ opens the find bar, `Enter` / `Shift+Enter` step through matches, `Esc` closes i
 Right-click the header for *copy class name*, *copy FQN*, or *copy path*;
 right-click a line to copy that line.
 
+The reader is tuned for long files, not for labels: a dedicated monospace stack
+(JetBrains Mono first) at 12.5px/22px, the theme's **primary** text colour, and a
+solid 600 weight, because a thin grey mono is the fastest way to make Java
+unreadable in a narrow sidebar. The line-number gutter is a fixed column with a
+hairline separator and tabular figures, and the row under the pointer is tinted.
+
+Scrollbars are drawn by the plugin rather than left to the host default: a 12px
+lane that is always reserved, a tinted track, and a solid rounded thumb that
+darkens on hover, so the right edge of a 4000-line file and the bottom edge of a
+long line are both obvious. The skin is scoped to the plugin's own scroll regions.
+
 ### Git
 
 The **Git** view reads the repository containing the panel's root (the session's
