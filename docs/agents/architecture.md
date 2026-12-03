@@ -20,6 +20,7 @@ through `connection.requestRejection` and fails closed when the service is absen
 | `/index/files` | path search over the walked tree, paged |
 | `/index/preview` · `/index/file` | fenced file reads for the preview pane and the file tab |
 | `/index/hierarchy` | supertypes, transitive subtypes, unresolved parents |
+| `/index/text` | content scan of the workspace (`lib/text.js`), `IDEA_BAD_QUERY`/`IDEA_BAD_PATTERN` |
 | `/recent/list` · `/recent/touch` | recent-files store beside the index cache |
 
 ### Route rules

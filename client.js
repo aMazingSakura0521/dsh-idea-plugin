@@ -38,7 +38,7 @@ window.__ModuleLoader__.load({
     /** Page sizes the result list offers; the host accepts up to 500 per page. */
     const PAGE_SIZES = [50, 100, 200, 500]
     const DEFAULT_PAGE_SIZE = 100
-    /** How many entries the recent-files view asks the host for. */
+    /** Recent files asked for by one query. */
     const RECENT_KEPT = 60
     /** Rows each group of the merged "search everywhere" view shows. */
     const EVERYWHERE_KEPT = 8
@@ -51,6 +51,11 @@ window.__ModuleLoader__.load({
     const KIND_FILTERS = ['class', 'interface', 'enum', 'annotation']
     /** How long the result list waits before fetching the preview of a new row. */
     const PREVIEW_DEBOUNCE_MS = 80
+    /**
+     * Text search scans the workspace, so it waits longer than a class query:
+     * a user typing a sentence should not launch a scan per keystroke.
+     */
+    const TEXT_DEBOUNCE_MS = 320
     /** Set in `apply`; the panel body has no `ctx` of its own to open tabs with. */
     let hostContext = null
     /** Last seeded view/root, so a new tab opens on the same workspace. */
@@ -74,6 +79,9 @@ window.__ModuleLoader__.load({
       filePageSize: DEFAULT_PAGE_SIZE,
       recentQuery: '',
       everywhereQuery: '',
+      textQuery: '',
+      textCase: false,
+      textRegex: false,
     }
 
     /**
@@ -304,6 +312,20 @@ window.__ModuleLoader__.load({
       everywhereRequests.version += 1
       if (everywhereRequests.listeners.size === 0) everywhereRequests.pending = true
       for (const listener of everywhereRequests.listeners) listener()
+    }
+
+    /**
+     * The same fan-out for Ctrl+Shift+F: the find-in-path shortcut is registered
+     * in `apply`, the text view lives inside the mounted panel.
+     * @type {{ version: number, pending: boolean, listeners: Set<() => void> }}
+     */
+    const textRequests = { version: 0, pending: false, listeners: new Set() }
+
+    /** Ask the mounted panel to switch to the text-search view and focus its box. */
+    function requestTextView() {
+      textRequests.version += 1
+      if (textRequests.listeners.size === 0) textRequests.pending = true
+      for (const listener of textRequests.listeners) listener()
     }
 
     /** POST one JSON request to the host half and unwrap its error shape. */
@@ -643,6 +665,9 @@ window.__ModuleLoader__.load({
       },
       segmented: {
         display: 'inline-flex',
+        // Five tabs plus counts have to survive a narrow sidebar: wrap rather
+        // than clip the last one, since Git is the tab people reach for last.
+        flexWrap: 'wrap',
         gap: '2px',
         padding: '2px',
         borderRadius: '9px',
@@ -1059,6 +1084,21 @@ window.__ModuleLoader__.load({
         background: 'var(--dsw-alias-state-business-primary, #388bfd)',
         borderColor: 'transparent',
       },
+      /**
+       * One hit from "find in path": the source line, clipped, in the code font.
+       * It must not push the row taller when a file has very long lines.
+       */
+      textMatch: {
+        fontFamily: MONO,
+        fontSize: '11.5px',
+        lineHeight: '16px',
+        color: LABEL_2,
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        flex: '1 1 auto',
+        minWidth: '0',
+      },
       pager: {
         display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto',
         padding: '4px 10px 6px', borderTop: `1px solid ${BORDER}`,
@@ -1403,6 +1443,16 @@ window.__ModuleLoader__.load({
       const [everywherePreview, setEverywherePreview] = React.useState(null)
       const [everywherePreviewBusy, setEverywherePreviewBusy] = React.useState(false)
 
+      // "Find in path" state: matches inside file contents, grouped by file.
+      const [textQuery, setTextQuery] = React.useState(() => panelMemory.textQuery)
+      const [textCase, setTextCase] = React.useState(() => panelMemory.textCase)
+      const [textRegex, setTextRegex] = React.useState(() => panelMemory.textRegex)
+      const [textReply, setTextReply] = React.useState(null)
+      const [textActive, setTextActive] = React.useState(0)
+      const [textPreview, setTextPreview] = React.useState(null)
+      const [textPreviewBusy, setTextPreviewBusy] = React.useState(false)
+      const [textBusy, setTextBusy] = React.useState(false)
+
       // Git state.
       const [repo, setRepo] = React.useState(null)
       const [selected, setSelected] = React.useState('')
@@ -1441,7 +1491,10 @@ window.__ModuleLoader__.load({
         panelMemory.filePageSize = filePageSize
         panelMemory.recentQuery = recentQuery
         panelMemory.everywhereQuery = everywhereQuery
-      }, [view, query, kindFilter, page, pageSize, fileQuery, filePage, filePageSize, recentQuery, everywhereQuery])
+        panelMemory.textQuery = textQuery
+        panelMemory.textCase = textCase
+        panelMemory.textRegex = textRegex
+      }, [view, query, kindFilter, page, pageSize, fileQuery, filePage, filePageSize, recentQuery, everywhereQuery, textQuery, textCase, textRegex])
 
       // Focus the picker's filter once it opens (not on every keystroke).
       React.useEffect(() => {
@@ -1481,10 +1534,12 @@ window.__ModuleLoader__.load({
       // Ctrl+E is the same hand-off for the recent list: switch view, then focus
       // its filter box so typing narrows the list immediately.
       React.useEffect(() => followRequests(recentRequests, 'recent'), [])
-
       // Double Shift (the IDEA gesture, bound in `apply`) lands on the merged
       // view with its box focused, so a user can type straight after the gesture.
       React.useEffect(() => followRequests(everywhereRequests, 'everywhere'), [])
+
+      // Ctrl+Shift+F is the find-in-path hand-off, same shape as the other two.
+      React.useEffect(() => followRequests(textRequests, 'text'), [])
 
       React.useEffect(() => {
         let alive = true
@@ -1873,6 +1928,81 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [everywhereActive, everywhereFlat, view, root, sessionId])
 
+      // "Find in path" reads file contents, so it runs only while the view is
+      // open, and with a longer debounce: each query is a bounded workspace scan.
+      React.useEffect(() => {
+        if (view !== 'text') return undefined
+        const needle = textQuery
+        if (needle.trim() === '') {
+          setTextReply(null)
+          setTextBusy(false)
+          return undefined
+        }
+        let alive = true
+        const timer = setTimeout(() => {
+          setTextBusy(true)
+          post('/index/text', { root, sessionId, query: needle, caseSensitive: textCase, regex: textRegex })
+            .then((data) => {
+              if (!alive) return
+              setTextReply(data)
+              setTextActive(0)
+            })
+            .catch((cause) => {
+              if (!alive) return
+              setTextReply(null)
+              setError(String(cause.message || cause))
+            })
+            .finally(() => { if (alive) setTextBusy(false) })
+        }, TEXT_DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [view, textQuery, textCase, textRegex, root, sessionId, nonce])
+
+      /** Matches grouped by file, in the order the host reported them. */
+      const textGroups = React.useMemo(() => {
+        const data = textReply
+        if (data === null || !Array.isArray(data.matches)) return []
+        const groups = []
+        let current = null
+        data.matches.forEach((match, at) => {
+          if (current === null || current.file !== match.file) {
+            current = { file: match.file, rows: [] }
+            groups.push(current)
+          }
+          current.rows.push({ match, at })
+        })
+        return groups
+      }, [textReply])
+
+      /** The keyboard walks the flattened list, across the file groups. */
+      const textFlat = React.useMemo(() => textGroups.flatMap((group) => group.rows.map((row) => row.match)), [textGroups])
+
+      // The highlighted match previews its file at the matched line.
+      React.useEffect(() => {
+        if (view !== 'text') return undefined
+        const match = textFlat[textActive]
+        if (match === undefined) {
+          setTextPreview(null)
+          return undefined
+        }
+        let alive = true
+        setTextPreviewBusy(true)
+        const timer = setTimeout(() => {
+          post('/index/preview', { root, sessionId, file: match.file, line: match.line })
+            .then((data) => { if (alive) setTextPreview({ entry: { file: match.file, line: match.line, name: splitPath(match.file).name }, data }) })
+            .catch(() => { if (alive) setTextPreview(null) })
+            .finally(() => { if (alive) setTextPreviewBusy(false) })
+        }, PREVIEW_DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [textActive, textFlat, view, root, sessionId])
+
       // IDEA behaviour: the root is announced as soon as the panel opens, so a
       // cold index builds in the background even before the first keystroke.
       React.useEffect(() => {
@@ -1957,6 +2087,44 @@ window.__ModuleLoader__.load({
         rememberRecent({ file: hit.file, line: 1, name: splitPath(hit.file).name })
         const token = rememberFile(payload)
         right.openTab(FILE_KIND, { params: { ...payload, token } })
+      }
+
+      /**
+       * Open one text match at its line. It is a file position, not a
+       * declaration, so the tab carries no class metadata.
+       */
+      function openTextMatch(match) {
+        if (match === undefined) return
+        const right = hostContext?.sidebarRight
+        if (right === undefined) {
+          setError('the sidebar is not available')
+          return
+        }
+        const payload = {
+          root: root === '' ? '' : root,
+          sessionId,
+          file: match.file,
+          line: match.line,
+          className: '',
+          fqcn: '',
+          kind: '',
+        }
+        rememberRecent({ file: match.file, line: match.line, name: splitPath(match.file).name })
+        const token = rememberFile(payload)
+        right.openTab(FILE_KIND, { params: { ...payload, token } })
+      }
+
+      function onTextKey(event) {
+        if (event.key === 'ArrowDown' && textFlat.length > 0) {
+          event.preventDefault()
+          setTextActive((current) => Math.min(current + 1, textFlat.length - 1))
+        } else if (event.key === 'ArrowUp' && textFlat.length > 0) {
+          event.preventDefault()
+          setTextActive((current) => Math.max(current - 1, 0))
+        } else if (event.key === 'Enter') {
+          event.preventDefault()
+          openTextMatch(textFlat[textActive])
+        }
       }
 
       /**
@@ -2144,6 +2312,7 @@ window.__ModuleLoader__.load({
           }, h(Icon, { name: 'search', size: 12 })),
           segmentButton(view === 'files', t('filesTab'), () => setView('files')),
           segmentButton(view === 'search', t('searchTab'), () => setView('search')),
+          segmentButton(view === 'text', t('textTab'), () => setView('text')),
           segmentButton(view === 'recent', t('recentTab'), () => setView('recent')),
           segmentButton(view === 'git',
             t('gitTab'),
@@ -2161,6 +2330,13 @@ window.__ModuleLoader__.load({
       // value, the placeholder and the key handler differ per view.
       const inputModel = view === 'files'
         ? { placeholder: t('filePlaceholder'), value: fileQuery, change: changeFileQuery, keys: onFileKey }
+        : view === 'text'
+          ? {
+              placeholder: t('textPlaceholder'),
+              value: textQuery,
+              change: (text) => { setTextQuery(text); setTextActive(0) },
+              keys: onTextKey,
+            }
         : view === 'recent'
           ? {
               placeholder: t('recentPlaceholder'),
@@ -2177,7 +2353,7 @@ window.__ModuleLoader__.load({
               }
             : { placeholder: t('searchPlaceholder'), value: query, change: changeQuery, keys: onSearchKey }
 
-      const inputRow = (view === 'search' || view === 'files' || view === 'recent' || view === 'everywhere')
+      const inputRow = (view === 'search' || view === 'files' || view === 'recent' || view === 'everywhere' || view === 'text')
         ? h('div', { style: styles.inputRow },
             h('div', { style: styles.inputShell },
               h(Icon, { name: 'search', size: 13 }),
@@ -2224,6 +2400,31 @@ window.__ModuleLoader__.load({
               }),
             ),
           )
+
+      // "Find in path" options: the two toggles IDEA puts next to the box, plus
+      // the scan report (how much was read, how long it took).
+      const textToggle = (label, on, toggle) => h('button', {
+        type: 'button',
+        style: { ...styles.kindChip, ...(on ? styles.kindChipActive : null) },
+        onClick: toggle,
+        'aria-pressed': on,
+      }, label)
+
+      const textOptions = view === 'text'
+        ? h('div', { style: styles.kindBar },
+            textToggle(t('textCase'), textCase, () => { setTextCase((current) => !current); setTextActive(0) }),
+            textToggle(t('textRegex'), textRegex, () => { setTextRegex((current) => !current); setTextActive(0) }),
+            h('span', { style: { flex: '1 1 auto' } }),
+            textReply !== null && typeof textReply.total === 'number'
+              ? h('span', { style: styles.sectionCount },
+                  fill(t('textSummary'), {
+                    total: textReply.total,
+                    files: textReply.files ?? 0,
+                    ms: textReply.ms ?? 0,
+                  }))
+              : null,
+          )
+        : null
 
       const indexLine = index === null
         ? ''
@@ -2481,6 +2682,72 @@ window.__ModuleLoader__.load({
           ),
           h('div', { style: styles.previewCol },
             PreviewPane({ t, preview: recentPreview, busy: recentPreviewBusy, onOpen: () => { openRecent(recentShown[recentActive]) } }),
+          ),
+        ),
+      )
+
+      // ----- text search ("find in path") --------------------------------
+      // Matches are grouped by file, the way IDEA's Find in Path lists them; the
+      // keyboard walks the flattened list so ↑/↓ crosses file boundaries.
+      const renderTextRow = (match, at) => {
+        const active = at === textActive
+        return h('button', {
+          key: `text:${match.file}:${match.line}:${match.column}`,
+          type: 'button',
+          style: { ...styles.row, ...(active ? styles.rowActive : null) },
+          title: `${match.file}:${match.line}:${match.column}`,
+          onClick: () => { setTextActive(at) },
+          onDoubleClick: () => { setTextActive(at); openTextMatch(match) },
+          onContextMenu: (event) => {
+            open(event, [
+              menuItem(t('openInTab'), () => { openTextMatch(match) }),
+              menuItem(t('copyPath'), () => { copyEntry(`${match.file}:${match.line}`, t('copyPath')) }),
+            ])
+          },
+        },
+          h('span', { style: { ...styles.previewNumber, flex: '0 0 auto', minWidth: '38px' } }, String(match.line)),
+          h('span', { style: styles.textMatch }, match.text),
+        )
+      }
+
+      const textRows = []
+      for (const group of textGroups) {
+        const parts = splitPath(group.file)
+        textRows.push(h('div', { key: `text:group:${group.file}`, style: styles.section },
+          h('span', { style: styles.sectionTitle, title: group.file }, `${parts.name}`),
+          h('span', { style: styles.sectionCount }, String(group.rows.length)),
+        ))
+        for (const row of group.rows) textRows.push(renderTextRow(row.match, row.at))
+      }
+
+      const textNotice = () => {
+        if (textReply === null) return null
+        if (textReply.capped === true) {
+          return h('div', { style: styles.hint }, fill(t('textCapped'), { total: textReply.total ?? 0 }))
+        }
+        if (textReply.partial === true) {
+          return h('div', { style: styles.hint }, fill(t('textPartial'), { files: textReply.files ?? 0 }))
+        }
+        return null
+      }
+
+      const textEmpty = textQuery.trim() === ''
+        ? h('div', { style: styles.centered },
+            h('span', { style: { color: LABEL_3, opacity: '0.9' } }, h(Icon, { name: 'search', size: 22 })),
+            h('span', { style: styles.centeredTitle }, t('textEmptyTitle')),
+            h('span', { style: styles.centeredText }, t('textHint')),
+          )
+        : h('div', { style: styles.hint }, textBusy ? t('textSearching') : t('textNoResults'))
+
+      const buildTextView = () => h(React.Fragment, null,
+        h('div', { style: styles.splitRow },
+          h('div', { style: styles.resultsCol },
+            textFlat.length === 0
+              ? textEmpty
+              : h('div', { style: styles.scroll }, h('div', { style: styles.list }, textNotice(), ...textRows)),
+          ),
+          h('div', { style: styles.previewCol },
+            PreviewPane({ t, preview: textPreview, busy: textPreviewBusy, onOpen: () => { openTextMatch(textFlat[textActive]) } }),
           ),
         ),
       )
@@ -2953,7 +3220,9 @@ window.__ModuleLoader__.load({
                 ? buildRecentView()
                 : view === 'everywhere'
                   ? buildEverywhereView()
-                  : buildSearchView()
+                  : view === 'text'
+                    ? buildTextView()
+                    : buildSearchView()
         } catch (failure) {
           const message = String(failure && failure.message ? failure.message : failure)
           report(`${view} view`, failure)
@@ -3029,6 +3298,7 @@ window.__ModuleLoader__.load({
         headerBar,
         envBanner,
         inputRow,
+        textOptions,
         viewBody,
         footer,
         ContextMenu({ menu, close }),
@@ -3659,6 +3929,9 @@ window.__ModuleLoader__.load({
         panelMemory.filePageSize = DEFAULT_PAGE_SIZE
         panelMemory.recentQuery = ''
         panelMemory.everywhereQuery = ''
+        panelMemory.textQuery = ''
+        panelMemory.textCase = false
+        panelMemory.textRegex = false
       },
       apply(ctx) {
         hostContext = ctx
@@ -3682,6 +3955,18 @@ window.__ModuleLoader__.load({
               noRecent: '没有匹配的最近文件',
               recentBusy: '正在读取最近记录…',
               commandRecent: '最近打开的文件',
+              textTab: '文本',
+              textPlaceholder: '在工程所有文件里搜内容，如 未获取到平台应用对象',
+              textHint: '按文件内容匹配（每次查询都会读文件，Ctrl+Shift+F 随时回到这里）；支持正则与大小写开关',
+              textEmptyTitle: '在文件内容里检索',
+              textSearching: '正在扫描工程文件…',
+              textNoResults: '没有匹配的文本',
+              textCase: '区分大小写',
+              textRegex: '正则',
+              textSummary: '{total} 处匹配 · 扫描 {files} 个文件 · {ms} ms',
+              textCapped: '结果已截断：只显示前 {total} 处匹配，缩小关键词可获得更精确的结果',
+              textPartial: '扫描范围已截断（已扫描 {files} 个文件），结果可能不完整',
+              commandText: '在工程中查找文本',
               searchEverywhere: '随处搜索',
               everywherePlaceholder: '类、文件、最近打开的文件（双击 Shift 打开）',
               everywhereHint: '输入类名、文件名或路径；类结果可右键查看继承层级，双击 Shift 随时回到这里',
@@ -3819,6 +4104,18 @@ window.__ModuleLoader__.load({
               noRecent: 'No matching recent files',
               recentBusy: 'Reading the recent list…',
               commandRecent: 'Recent files',
+              textTab: 'Text',
+              textPlaceholder: 'Search file contents, e.g. order not found',
+              textHint: 'Matches inside files, not names (every query reads files; Ctrl+Shift+F comes back here). Regex and case toggles included.',
+              textEmptyTitle: 'Find in path',
+              textSearching: 'Scanning workspace files…',
+              textNoResults: 'No matching text',
+              textCase: 'Match case',
+              textRegex: 'Regex',
+              textSummary: '{total} matches · {files} files scanned · {ms} ms',
+              textCapped: 'Results truncated: showing the first {total} matches — narrow the query for a precise answer',
+              textPartial: 'Scan truncated ({files} files scanned), so results may be incomplete',
+              commandText: 'Find text in the project',
               searchEverywhere: 'Search everywhere',
               everywherePlaceholder: 'Classes, files and recent files (double Shift)',
               everywhereHint: 'Type a class, a file name or a path; right-click a class to see its hierarchy, or double Shift to come back here',
@@ -4134,6 +4431,41 @@ window.__ModuleLoader__.load({
             return undefined
           }
         }, 'dsh-idea-plugin: Ctrl+E')
+
+        // Ctrl+Shift+F is IDEA's "find in path": the text view scans file
+        // contents, so it is a separate command rather than a mode of the class
+        // box. A host that reserves the chord rejects the registration and the
+        // header's Text tab stays the way in.
+        ctx.effect(() => {
+          try {
+            const registration = ctx.shortcuts.register({
+              id: 'dsh-idea-plugin.text',
+              label: () => translate('commandText'),
+              aliases: ['find in path', 'search text', 'idea text'],
+              defaults: {
+                'desktop:windows': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+                'desktop:macos': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+                'desktop:linux': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+                'web:windows': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+                'web:macos': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+              },
+              regions: ['page', 'editable'],
+              modals: [],
+              resolve: () => ({
+                status: 'handled',
+                run: () => {
+                  ctx.sidebarRight.openTab(KIND)
+                  requestTextView()
+                },
+              }),
+            })
+            return registration
+          } catch (cause) {
+            report('shortcut', cause)
+            ctx.logger?.warn?.(`[${NS}] Ctrl+Shift+F is unavailable: ${String(cause?.message ?? cause)}`)
+            return undefined
+          }
+        }, 'dsh-idea-plugin: Ctrl+Shift+F')
 
       },
     }

@@ -55,6 +55,7 @@ lib/indexer.js            Java index, cache, watcher, search, hierarchy
 lib/git.js                read-only Git commands
 lib/executables.js        locates git (config → env → PATH → known dirs)
 lib/recent.js             recent-files store
+lib/text.js               content scan for the Text view (find in path)
 lib/preflight.js          /env/check answers
 scripts/verify*.mjs       the offline suites
 docs/DESIGN.md            why the seams are where they are

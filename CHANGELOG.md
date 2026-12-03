@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-03
+
+### Added
+
+- **Text search** (`Ctrl+Shift+F`, IDEA's *Find in Path*): a new **Text** view that
+  matches **inside** files — a message, a log line, a fragment — instead of names.
+  Results are grouped per file with the line number and the matched line;
+  double-click or `Enter` opens the file at that line. Two switches ride under the
+  box (*Match case*, *Regex*). The scan reuses the index's skip list
+  (`node_modules`, `target`, `build`, `.git`, …), reads at most 1 MiB per file,
+  skips binaries by NUL-byte sniffing, and stops at 300 matches or a time budget,
+  saying so in the list when it truncates. Nothing is cached: an edit shows up on
+  the next query. Exposed as `POST /api/index/text` with `IDEA_BAD_QUERY` for an
+  empty box and `IDEA_BAD_PATTERN` for an invalid regular expression.
+- `lib/text.js` is the new host module; the `Text` tab is registered beside the
+  other segments, and the panel remembers its last query and switch state like the
+  other views.
+
 ## [1.0.1] — 2026-12-03
 
 ### Added

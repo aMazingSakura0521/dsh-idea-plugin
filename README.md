@@ -262,8 +262,9 @@ entry as above.
 
 Open the panel with **`Ctrl+Shift+N`**, the **expand button in the conversation
 title bar**, or the panel's **`+` -> "Search Java classes by name"** card.
-**`Ctrl+E`** opens it straight on the recent-files list, and a **double tap of
-`Shift`** opens **Search Everywhere** (IDEA's gesture) on the merged list.
+**`Ctrl+E`** opens it straight on the recent-files list, **`Ctrl+Shift+F`** on the
+text search, and a **double tap of `Shift`** opens **Search Everywhere** (IDEA's
+gesture) on the merged list.
 
 > `Ctrl+Shift+N` rather than IDEA's `Ctrl+N`: `Ctrl+N` is DSH's *new session*. In a
 > browser tab, `Ctrl+Shift+N` is a private window, so use the title-bar button or
@@ -307,6 +308,29 @@ Right-click a class result for **Show implementations**.
 
 The **Files** view searches every file in the project by name or path, with the
 same preview, tab opening, and paging.
+
+### Text
+
+The **Text** view (or **`Ctrl+Shift+F`**) searches **inside** files, the way
+IDEA's *Find in Path* does. Type a message or a fragment — `未获取到平台应用对象`,
+`TODO`, a log line — and every file whose contents match is listed once per
+matching line, grouped by file, with the line number and the matched line shown.
+Double click (or `Enter`) opens the file at that line.
+
+Two switches sit under the box: **Match case** and **Regex**. Results are capped
+at 300 matches and the scan at a time budget, so a keystroke never queues behind a
+monorepo walk; when either cap is hit the list says so instead of pretending to be
+complete. `node_modules`, `target`, `build`, `.git` and the other build output
+directories are skipped exactly as in the index, files above 1 MiB are read up to
+1 MiB, and anything whose first bytes contain a NUL byte (jars, class files,
+images) is skipped as binary.
+
+Unlike the declaration index this is a **scan, not an index**: nothing is cached,
+so an edit is visible on the next query without waiting for a rebuild — and a
+query costs a walk of the project. Class and file search still answer from memory.
+
+> In a browser tab `Ctrl+Shift+F` may already be taken by the page and the binding
+> is rejected; the **Text** tab always works.
 
 ### Recent files
 
@@ -412,6 +436,8 @@ view does not re-walk a large tree.
 
 - **Java declarations only** for class search (`.java`). File search covers every
   file; TypeScript / Python / C# declaration indexing is future work.
+- **Text search reads files per query**, not from an index: it is capped at 300
+  matches and a time budget, and a pattern cannot span a line boundary.
 - The hierarchy is built from declared `extends`/`implements` clauses, so it knows
   the types your workspace contains. A supertype from a dependency is shown as
   "not found in the workspace", and method-level *find overrides* is not offered

@@ -17,6 +17,7 @@ import { candidatesFor, clearExecutableCache, describeSearch, resolveExecutable,
 import { createIndexer, scoreMatch } from '../lib/indexer.js'
 import { environment } from '../lib/preflight.js'
 import { forgetRecent, listRecent, touchRecent } from '../lib/recent.js'
+import { searchText } from '../lib/text.js'
 
 /** Fake Node request: a method, a URL, and a JSON body as Buffers. */
 function fakeRequest(method, url, body) {
@@ -389,6 +390,39 @@ const listed = await call(recentApi, { url: '/dsh-idea-plugin/api/recent/list', 
 check('POST /recent/list returns the saved entry', listed.status === 200 && listed.json.entries[0]?.name === 'Hello', JSON.stringify(listed.json))
 check('POST /recent/touch refuses a bad path', (await call(recentApi, { url: '/dsh-idea-plugin/api/recent/touch', body: { root, entry: { file: '/etc/passwd' } } })).status === 400)
 
+
+// ---- P3: text search ("find in path") --------------------------------------
+// A message in a string literal is neither a declaration nor a path, so it needs
+// a content scan. These pin the match shape (file:line:column), the two switches
+// and what the scan refuses to read.
+console.log('text search:')
+const textRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-text-'))
+mkdirSync(join(textRoot, 'src', 'main', 'java', 'demo'), { recursive: true })
+mkdirSync(join(textRoot, 'target', 'classes'), { recursive: true })
+writeFileSync(join(textRoot, 'src', 'main', 'java', 'demo', 'Message.java'),
+  'package demo;\npublic class Message {\n  String hint = "未获取到平台应用对象";\n}\n')
+writeFileSync(join(textRoot, 'src', 'main', 'java', 'demo', 'Other.java'),
+  'package demo;\npublic class Other {\n  // Hello world\n  String again = "未获取到平台应用对象";\n}\n')
+writeFileSync(join(textRoot, 'target', 'classes', 'Ignored.java'), 'class Ignored { String token = "UnreachableToken"; }\n')
+writeFileSync(join(textRoot, 'src', 'blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0x4e, 0x00]))
+const textHit = await searchText(textRoot, { query: '未获取到平台应用对象' })
+check('a string in a literal is found', textHit.total === 2 && textHit.matchedFiles === 2, JSON.stringify({ total: textHit.total, files: textHit.matchedFiles }))
+check('the hit carries a workspace-relative path', textHit.matches[0]?.file === 'src/main/java/demo/Message.java', JSON.stringify(textHit.matches[0]))
+check('the hit carries its line', textHit.matches[0]?.line === 3, String(textHit.matches[0]?.line))
+check('the hit carries its column', textHit.matches[0]?.column === 18, String(textHit.matches[0]?.column))
+check('the matched line is returned for display', String(textHit.matches[0]?.text).includes('未获取到平台应用对象'), textHit.matches[0]?.text)
+check('skipped directories are not scanned', (await searchText(textRoot, { query: 'UnreachableToken' })).total === 0)
+check('binary files are skipped, not decoded', (await searchText(textRoot, { query: 'UnreachableToken' })).skippedBinary === 1)
+check('matching ignores case by default', (await searchText(textRoot, { query: 'hello world' })).total === 1)
+check('match-case is honoured', (await searchText(textRoot, { query: 'hello world', caseSensitive: true })).total === 0)
+check('a regular expression is supported', (await searchText(textRoot, { query: '未获取到.{4}对象', regex: true })).total === 2)
+check('a query with no hits is empty, not an error', (await searchText(textRoot, { query: 'zzqx-none' })).total === 0)
+const textApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', indexer)
+const textReply = await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: textRoot, query: 'Hello world' } })
+check('POST /index/text answers with matches', textReply.status === 200 && textReply.json.total === 1, JSON.stringify(textReply.json))
+check('POST /index/text reports the scan', textReply.status === 200 && textReply.json.files >= 2 && typeof textReply.json.ms === 'number', JSON.stringify(textReply.json))
+check('POST /index/text refuses an empty query', (await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: textRoot, query: '   ' } })).status === 400)
+check('POST /index/text refuses a broken pattern', (await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: textRoot, query: '(', regex: true } })).status === 400)
 
 // ---- P2: IDEA-style matching, including path-qualified patterns ------------
 console.log('matching:')

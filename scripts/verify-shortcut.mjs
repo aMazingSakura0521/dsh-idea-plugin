@@ -140,6 +140,29 @@ const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 check('client.js still declares Ctrl+Shift+N on desktop',
   /'desktop:windows': \{ code: 'KeyN', modifiers: \['primary', 'shift'\] \}/.test(source))
 
+// Ctrl+Shift+F ("find in path") follows the same rules. The Web table is limited
+// to the browser-approved spellings, so only windows and macos carry it: a
+// primary+shift KeyF on web:linux would reject the command on that profile.
+const textDefaults = {
+  'desktop:windows': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+  'desktop:macos': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+  'desktop:linux': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+  'web:windows': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+  'web:macos': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+}
+for (const platform of ['windows', 'macos', 'linux']) {
+  const desktop = textDefaults[`desktop:${platform}`]
+  check(`text: desktop:${platform} registers`, bindingIssue(normalize(desktop, platform), 'desktop', platform) === null, String(bindingIssue(normalize(desktop, platform), 'desktop', platform)))
+  const web = textDefaults[`web:${platform}`]
+  if (web === undefined) {
+    check(`text: web:${platform} stays unbound (omitted is legal)`, true)
+    continue
+  }
+  check(`text: web:${platform} is a supported browser binding`, bindingIssue(normalize(web, platform), 'web', platform) === null, String(bindingIssue(normalize(web, platform), 'web', platform)))
+}
+check('text: client.js still declares Ctrl+Shift+F on desktop',
+  /'desktop:windows': \{ code: 'KeyF', modifiers: \['primary', 'shift'\] \}/.test(source))
+
 if (failures > 0) {
   console.log(`\n${failures} check(s) failed`)
   process.exitCode = 1

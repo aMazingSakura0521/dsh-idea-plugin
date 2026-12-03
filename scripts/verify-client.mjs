@@ -431,7 +431,7 @@ check(
   })(),
   JSON.stringify(record.opened),
 )
-check('every registration is disposable', record.effects.length === 12, JSON.stringify(record.effects))
+check('every registration is disposable', record.effects.length === 13, JSON.stringify(record.effects))
 
 const recentCommand = record.shortcutList.find((command) => command.id === 'dsh-idea-plugin.recent')
 check('Ctrl+E is registered as its own command', recentCommand !== undefined && recentCommand.id === 'dsh-idea-plugin.recent', JSON.stringify(record.shortcutList.map((command) => command.id)))
@@ -445,6 +445,21 @@ check(
       return record.opened.some((entry) => entry.kind === 'idea-search')
     })(),
   JSON.stringify({ opened: record.opened, defaults: recentCommand && recentCommand.defaults }),
+)
+
+const textCommand = record.shortcutList.find((command) => command.id === 'dsh-idea-plugin.text')
+check('Ctrl+Shift+F is registered as its own command', textCommand !== undefined, JSON.stringify(record.shortcutList.map((command) => command.id)))
+check(
+  'Ctrl+Shift+F opens the panel and asks for the text view',
+  textCommand !== undefined && textCommand.defaults['desktop:windows']?.code === 'KeyF'
+    && textCommand.defaults['desktop:windows']?.modifiers?.includes('shift')
+    && textCommand.regions.includes('page') && (() => {
+      const resolved = textCommand.resolve({ target: null, source: 'document', modal: null })
+      if (resolved.status !== 'handled') return false
+      resolved.run()
+      return record.opened.some((entry) => entry.kind === 'idea-search')
+    })(),
+  JSON.stringify({ opened: record.opened, defaults: textCommand && textCommand.defaults }),
 )
 
 // ---------------------------------------------------------------------------
@@ -733,6 +748,98 @@ try {
   recentError = String(cause && cause.message ? cause.message : cause)
 }
 check('the Recent view asks the host for its list and renders it', recentError === '', `${recentError} | text=${recentText.slice(-300)} | body=${JSON.stringify(recentCall && recentCall.body)}`)
+
+// Text search ("find in path"): the segment sends the query to /index/text, the
+// two switches travel with it, and a row opens the file at the matched line.
+let textError = ''
+let textText = ''
+let textCalls = []
+try {
+  replies['/index/text'] = {
+    state: 'ready',
+    root: 'D:/repo',
+    query: '未获取到',
+    regex: false,
+    caseSensitive: false,
+    matches: [
+      { file: 'src/main/java/demo/Message.java', line: 3, column: 18, text: 'String hint = "未获取到平台应用对象";' },
+      { file: 'src/main/java/demo/Message.java', line: 9, column: 5, text: 'String other = "未获取到用户";' },
+    ],
+    total: 2,
+    files: 12,
+    matchedFiles: 1,
+    skippedBinary: 1,
+    capped: false,
+    partial: false,
+    truncatedFiles: false,
+    ms: 7,
+  }
+  replies['/index/preview'] = { file: 'src/main/java/demo/Message.java', line: 3, lines: [{ n: 3, text: 'String hint = "未获取到平台应用对象";' }], total: 1, truncated: false }
+  record.opened.length = 0
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: '未获取到' } })
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 420))
+      view = await panel.settle()
+      textText = text(view)
+      textCalls = record.requests.filter((call) => call.path === '/index/text')
+      const first = textCalls[textCalls.length - 1]
+      if (first === undefined) textError = '/index/text was not requested'
+      else if (first.body === null || first.body.query !== '未获取到' || first.body.caseSensitive !== false || first.body.regex !== false) {
+        textError = `bad body ${JSON.stringify(first.body)}`
+      } else if (!/Message\.java/.test(textText) || !/未获取到平台应用对象/.test(textText)) textError = 'match rows not rendered'
+      else {
+        const caseToggle = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textCase')
+        if (caseToggle === undefined) textError = 'no match-case toggle'
+        else {
+          caseToggle.props.onClick()
+          await panel.settle()
+          await new Promise((resolve) => setTimeout(resolve, 420))
+          view = await panel.settle()
+          const afterCase = record.requests.filter((call) => call.path === '/index/text').pop()
+          if (afterCase === undefined || afterCase.body === null || afterCase.body.caseSensitive !== true) {
+            textError = `the match-case toggle did not travel: ${JSON.stringify(afterCase && afterCase.body)}`
+          } else {
+            const regexToggle = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textRegex')
+            if (regexToggle === undefined) textError = 'no regex toggle'
+            else {
+              regexToggle.props.onClick()
+              await panel.settle()
+              await new Promise((resolve) => setTimeout(resolve, 420))
+              view = await panel.settle()
+              const afterRegex = record.requests.filter((call) => call.path === '/index/text').pop()
+              if (afterRegex === undefined || afterRegex.body === null || afterRegex.body.regex !== true) {
+                textError = `the regex toggle did not travel: ${JSON.stringify(afterRegex && afterRegex.body)}`
+              } else {
+                const row = nodes(view).find((candidate) => candidate.props?.title === 'src/main/java/demo/Message.java:3:18')
+                if (row === undefined) textError = 'no row to open'
+                else {
+                  row.props.onDoubleClick()
+                  await panel.settle()
+                  await new Promise((resolve) => setTimeout(resolve, 60))
+                  const opened = record.opened.filter((entry) => entry.kind === 'idea-file').pop()
+                  if (opened === undefined) textError = 'the row did not open a file tab'
+                  else if (opened.params.line !== 3) textError = `opened line ${opened.params.line}`
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+} catch (cause) {
+  textError = String(cause && cause.message ? cause.message : cause)
+}
+check('the Text view searches file contents and opens a hit on its line', textError === '', `${textError} | text=${textText.slice(-300)} | calls=${JSON.stringify(textCalls.map((call) => call.body))}`)
 
 // Search Everywhere: the double-Shift gesture opens the panel in the merged
 // view, and typing there groups classes, files and recent files together.
