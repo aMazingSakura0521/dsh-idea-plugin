@@ -6,7 +6,9 @@ Both are plain JavaScript with JSDoc types — there is **no build step**, so wh
 you edit is what runs.
 
 `CLAUDE.md` only points here; this file is the single source of truth. Edit it
-whenever a convention changes, in the same commit as the change.
+whenever a convention changes, in the same commit as the change. Personal,
+machine-local additions belong in `AGENTS.local.md` (gitignored) — DSH reads it
+after this file.
 
 **Scope of this document:** every agent (human-directed or autonomous) changing
 code, tests, docs or packaging in this repository. Read it fully before your

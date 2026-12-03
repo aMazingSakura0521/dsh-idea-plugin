@@ -11,6 +11,10 @@ dsh-idea-plugin-client.*
 npm-token.txt
 .npmrc
 
+# Per-developer agent instructions: DSH reads these last, they are machine-local
+AGENTS.local.md
+CLAUDE.local.md
+
 # Editor and OS noise
 .vscode/
 .idea/
