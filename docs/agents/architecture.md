@@ -73,6 +73,10 @@ uses the resolver, hardens the environment (`GIT_TERMINAL_PROMPT=0`,
   the channel sets `pending` and the panel catches up on mount — never assume a
   mounted listener exists.
 - Styling comes from the theme tokens (`--dsw-alias-*`, `--ds-font-*`) and the
-  `styles` table in `client.js`; the panel follows light and dark themes and a
-  narrow sidebar.
+  `styles` table in `client.js`, plus one scoped
+  `<style data-dsh-idea-plugin="scroll">` injected in `apply()` and removed on
+  dispose (the scrollbar skin — a browser bar needs `::-webkit-scrollbar`, which
+  inline styles cannot express; its greys are literal `rgba` so the bars stay
+  neutral in both themes). The panel follows light and dark themes and a narrow
+  sidebar.
 - Keyboard paths are part of the contract: `↑/↓`, `Enter`, `Esc`, header segments.

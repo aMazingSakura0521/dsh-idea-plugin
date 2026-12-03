@@ -15,14 +15,12 @@ All notable changes to this project are documented here. The format follows
   pointer is tinted. The preview pane on the right of every list got the same
   treatment.
 - **Scrollbars are visible.** Scroll regions now carry a skin of their own: a 12px
-  reserved lane, a tinted track, a solid rounded thumb with hover/active states,
-  and `scrollbar-gutter: stable` so nothing reflows when a long file arrives. It is
-  injected as one scoped `<style>` element (inline styles cannot express
-  `::-webkit-scrollbar`), removed when the plugin is disabled, and doubles the class
-  on the pseudo-elements so a host sheet cannot win the cascade by order.
-
-### Changed
-
+  reserved lane where the browser draws WebKit bars (a `thin` standard-property
+  fallback elsewhere), a tinted track, a solid rounded thumb with hover/active
+  states, and `scrollbar-gutter: stable` so nothing reflows when a long file
+  arrives. It is injected as one scoped `<style>` element (inline styles cannot
+  express `::-webkit-scrollbar`), removed when the plugin is disabled, and doubles
+  the class on the pseudo-elements so a host sheet cannot win the cascade by order.
 - **Show implementations now opens source.** Picking a row in the filter box opens
   the chosen type's file at its declaration line, the same destination as IDEA's
   *Go To Implementation*; it no longer pushes a graph of that type. The hierarchy is

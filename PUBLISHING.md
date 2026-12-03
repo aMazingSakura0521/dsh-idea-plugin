@@ -44,9 +44,10 @@ npm test                 # 三套离线测试：宿主半、浏览器半、快�
 npm pack --dry-run       # 只看会打包哪些文件，不生成 tgz
 ```
 
-`--dry-run` 应该看到 18 个文件、约 78 kB，包含 `lib/`（含 `executables.js`）、
-`client.js`、`cordis.patch.yml`、`icon.svg`、`locale/`、`docs/`、两个 README、
-`CHANGELOG.md`、`LICENSE`、`THIRD-PARTY-NOTICES.md`。
+`--dry-run` 应该看到 19 个文件、约 105 kB，包含 `lib/`（含 `executables.js`、
+`text.js`）、`client.js`、`cordis.patch.yml`、`icon.svg`、`locale/`、两个 README、
+`CHANGELOG.md`、`LICENSE`、`THIRD-PARTY-NOTICES.md`。`docs/` 和 `scripts/` 不在包里
+（`docs/` 只服务于仓库读者和 coding agent，`scripts/` 是测试）。
 
 判断标准很简单：**`files` 白名单是唯一合同**。本地 link 进 profile 时目录里的文件
 全都在，链接安装会掩盖「新文件没写进 `files`」的问题；tarball 不会。
@@ -104,10 +105,14 @@ npm init -y; npm i dsh-idea-plugin
 
 ```powershell
 # 1. 改代码 + 更新 CHANGELOG.md 的 Unreleased/版本段落
-npm version patch          # 或 minor / major；会改 package.json 并打 git tag
-git push --follow-tags
+npm version patch --no-git-tag-version   # 或 minor / major；只改 package.json + lock
+git commit -am "chore: release X.Y.Z"
+git push origin-ssh HEAD
 npm publish
 ```
+
+`--no-git-tag-version` 是有意的：本仓库的发布提交走同一个分支，不推 tag，版本号由
+`package.json` 和 `CHANGELOG.md` 记录。
 
 版本号规则：修 bug 用 `patch`，加功能用 `minor`，破坏性改动用 `major`。**同一个版本
 号发布后不可覆盖**，必须换号。

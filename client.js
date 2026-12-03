@@ -384,11 +384,12 @@ window.__ModuleLoader__.load({
 
     const MONO = 'var(--ds-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace)'
     /**
-     * The reading face for source code. A dedicated mono first (JetBrains Mono when
-     * the machine has it, which is what IDEA itself ships), then the host's mono
-     * variable, then the platform stack — never a proportional font for code.
+     * The reading face for source code. JetBrains Mono first — it is what IDEA
+     * itself ships, so a developer machine often has it — then the host's code font
+     * (should it define one) and its mono variable, then the platform stack. Never a
+     * proportional font for code.
      */
-    const CODE_FONT = 'var(--ds-font-code, var(--ds-font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Courier New", monospace))'
+    const CODE_FONT = '"JetBrains Mono", var(--ds-font-code, var(--ds-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Courier New", monospace))'
     const BORDER = 'var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.20))'
     const LABEL = 'var(--dsw-alias-label-primary, inherit)'
     const LABEL_2 = 'var(--dsw-alias-label-secondary, rgba(200, 200, 200, 0.85))'
@@ -1710,31 +1711,45 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [sessionId])
 
-      // The identity of the class search these states belong to. It leaves out the
-      // workspace root on purpose: the root is still unknown on the first render
-      // after a remount, and the remembered page already carries its own root.
+      // The identity of the class search these states belong to. The workspace root
+      // is not part of the key, but a hit below does require the same root: an empty
+      // root means "the session's default root", not "unknown".
       const searchKey = searchKeyOf([sessionId, query, kindFilter, page, pageSize])
 
       // Debounced search; a stale index keeps answering while the host
       // reconciles in the background, so the list is refreshed when that lands.
       React.useEffect(() => {
-        if (view !== 'search') return undefined
+        // This effect owns `searching`, which drives the header's refresh button.
+        // Abandoning a request (a view change or a cleared box) skips the reply's
+        // own `finally`, so the flag is cleared here rather than left set for
+        // every other view, where the button would look permanently dead.
+        if (view !== 'search') {
+          setSearching(false)
+          return undefined
+        }
         if (query.trim() === '') {
           setResults([])
           setIndex(null)
+          setSearching(false)
           return undefined
         }
         // Coming back to the panel must not repeat a query the user already
         // waited for: the remembered page answers it, when it is the same
         // question for the same workspace. A refresh empties it (see `refresh`).
+        // The root must match exactly: a cleared root is the session default, so
+        // serving the page fetched from another root would list files that this
+        // root cannot open.
         if (searchMemory.key === searchKey && searchMemory.data !== null
           && searchMemory.data.rebuilding !== true
-          && (root === '' || root === searchMemory.root)) {
+          && root === searchMemory.root) {
           setIndex(searchMemory.data)
           setResults(searchMemory.results)
           setTotal(searchMemory.total)
           setOtherKinds(searchMemory.otherKinds)
           setSearching(false)
+          // The remembered page is a fresh answer, so an error from a later
+          // query must not sit in the footer next to it.
+          setError('')
           return undefined
         }
         let alive = true

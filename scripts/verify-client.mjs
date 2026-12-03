@@ -103,13 +103,18 @@ const headChildren = []
 globalThis.document = {
   addEventListener() {},
   removeEventListener() {},
-  querySelector() { return null },
+  // The scroll-skin effect deletes a sheet left behind by an earlier enable before
+  // adding its own, so the stand-in must find one. Only this selector matters here.
+  querySelector(selector) {
+    if (selector !== 'style[data-dsh-idea-plugin="scroll"]') return null
+    return headChildren.find((node) => node.attributes && node.attributes['data-dsh-idea-plugin'] === 'scroll') ?? null
+  },
   querySelectorAll() { return [] },
   createElement() {
     return {
       style: {},
       select() {},
-      remove() {},
+      remove() { if (this.parentNode) this.parentNode.removeChild(this) },
       appendChild() {},
       focus() {},
       attributes: {},
@@ -249,7 +254,10 @@ globalThis.fetch = async (url, init) => {
   let body = null
   try { body = init && init.body ? JSON.parse(init.body) : null } catch { body = null }
   record.requests.push({ path, body })
-  const payload = (path === '/env/check' ? envReply : replies[path]) ?? { ok: true }
+  // A reply may be a function, so a check can make one endpoint slow and watch
+  // what the panel does while a request is still in flight.
+  const raw = (path === '/env/check' ? envReply : replies[path]) ?? { ok: true }
+  const payload = typeof raw === 'function' ? await raw({ path, body }) : raw
   if (path === '/index/preview') record.previewReplies.push(payload)
   return { ok: true, status: 200, json: async () => payload }
 }
@@ -470,7 +478,7 @@ const skin = headChildren.filter((node) => node['data-dsh-idea-plugin'] === 'scr
 check(
   'the scrollbar skin is injected once into the document head',
   skin.length === 1 && /::-webkit-scrollbar-thumb/.test(String(skin[0] && skin[0].textContent)),
-  JSON.stringify(headChildren.length),
+  `skin nodes=${skin.length} head=${JSON.stringify(headChildren.length)}`,
 )
 check(
   'the skin widens both bars and stays scoped to the plugin',
@@ -486,6 +494,13 @@ check(
   skin.length === 1
     && String(skin[0].textContent).split('{').length === String(skin[0].textContent).split('}').length,
   skin.length === 1 ? `${String(skin[0].textContent).split('{').length - 1} blocks` : 'no sheet',
+)
+// The row tint lives in the same sheet, which is why it is asserted here and not
+// next to the reader: React cannot express a `:hover` rule either.
+check(
+  'the skin tints the code row under the pointer',
+  skin.length === 1 && /\.dsh-idea-code-row:hover\{background:/.test(String(skin[0].textContent)),
+  'no hover rule',
 )
 const disposeSkin = record.disposers['dsh-idea-plugin: scroll skin']
 check('the scroll skin is disposed with the plugin', typeof disposeSkin === 'function', typeof disposeSkin)
@@ -685,6 +700,24 @@ check(
     && codeScroll.props.style.overflowX === 'auto'
     && codeScroll.props.style.overflowY === 'auto',
   JSON.stringify(codeScroll && { className: codeScroll.props.className, style: codeScroll.props.style }),
+)
+// The metrics the changelog promises: a fixed gutter with a hairline, and the
+// 12.5px/22px rhythm that `CODE_LINE_HEIGHT` also relies on to scroll to a line.
+const codeGutter = codeRow === undefined
+  ? undefined
+  : nodes(codeRow).find((candidate) => /^\d+$/.test(text(candidate).trim()))
+check(
+  'the reader uses the documented 12.5px/22px metrics',
+  String(codeScroll && codeScroll.props.style.fontSize) === '12.5px'
+    && String(codeScroll && codeScroll.props.style.lineHeight) === '22px',
+  `${String(codeScroll && codeScroll.props.style.fontSize)}/${String(codeScroll && codeScroll.props.style.lineHeight)}`,
+)
+check(
+  'the gutter is a fixed lane with a hairline',
+  codeGutter !== undefined
+    && String(codeGutter.props.style.width) === '46px'
+    && /1px solid/.test(String(codeGutter.props.style.borderRight)),
+  JSON.stringify(codeGutter && { width: codeGutter.props.style.width, borderRight: codeGutter.props.style.borderRight }),
 )
 
 const emptyFile = await mount(fileBody.Component, {
@@ -1039,6 +1072,7 @@ try {
   const button = nodes(node).find((candidate) => candidate.type === 'button'
     && (candidate.props.title === 't:refresh' || candidate.props['aria-label'] === 't:refresh'))
   if (button === undefined) refreshError = 'no refresh button'
+  else if (button.props.disabled === true) refreshError = 'the refresh button is disabled at rest'
   else {
     button.props.onClick()
     await panel.settle()
@@ -1051,6 +1085,91 @@ try {
   refreshError = String(cause && cause.message ? cause.message : cause)
 }
 check('the refresh control re-runs a remembered query', refreshError === '', refreshError)
+
+// A remembered page is a fresh answer: the failure of a *later* query must not stay
+// in the footer beside it. Two queries, one failure, then back to the good page.
+let staleErrorError = ''
+let staleErrorDetail = ''
+try {
+  const normalSearch = replies['/index/search']
+  replies['/index/search'] = async (request) => {
+    if (request !== undefined && request.body !== undefined && request.body.query === 'Boom') {
+      throw new Error('the host refused this query')
+    }
+    return normalSearch
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const typeInto = async (value) => {
+    let node = await panel.settle()
+    const box = nodes(node).find((candidate) => candidate.type === 'input')
+    if (box === undefined) return ''
+    box.props.onChange({ target: { value } })
+    await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    node = await panel.settle()
+    return text(node)
+  }
+  const good = await typeInto('Hello')
+  const failed = await typeInto('Boom')
+  const restored = await typeInto('Hello')
+  staleErrorDetail = `failed=${failed.includes('refused')} restored=${restored.includes('refused')}`
+  if (!good.includes('HelloService')) staleErrorError = 'the first query never rendered'
+  else if (!failed.includes('refused')) staleErrorError = 'the failure never reached the footer'
+  else if (!restored.includes('HelloService')) staleErrorError = 'the remembered page did not come back'
+  else if (restored.includes('refused')) staleErrorError = 'the stale error survived the remembered page'
+  replies['/index/search'] = normalSearch
+} catch (cause) {
+  staleErrorError = String(cause && cause.message ? cause.message : cause)
+}
+check('a remembered page drops the error of a later query', staleErrorError === '', `${staleErrorError} | ${staleErrorDetail}`)
+
+// Levelling: the same button must not stay disabled when a request is abandoned.
+// The flag that disables it is cleared by the effect that owns it, so leaving the
+// search view mid-flight — a slow host and a click on Git — must not leave the
+// header's only refresh affordance dead.
+let abandonError = ''
+let abandonDetail = ''
+try {
+  const normalSearch = replies['/index/search']
+  replies['/index/search'] = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    return normalSearch
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const findRefresh = (candidate) => nodes(candidate).find((node) => node.type === 'button'
+    && (node.props.title === 't:refresh' || node.props['aria-label'] === 't:refresh'))
+  let node = await panel.settle()
+  const box = nodes(node).find((candidate) => candidate.type === 'input')
+  if (box === undefined) abandonError = 'no search box'
+  else {
+    box.props.onChange({ target: { value: 'Slow' } })
+    await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    node = await panel.settle()
+    const inFlight = findRefresh(node)
+    if (inFlight === undefined) abandonError = 'no refresh button while a search runs'
+    else if (inFlight.props.disabled !== true) abandonError = 'the refresh button is not disabled while a search runs'
+    else {
+      const gitSegment = button(node, 't:gitTab')
+      if (gitSegment === undefined) abandonError = 'no Git segment'
+      else {
+        gitSegment.props.onClick()
+        await panel.settle()
+        // Let the abandoned reply land and be dropped.
+        await new Promise((resolve) => setTimeout(resolve, 700))
+        node = await panel.settle()
+        const after = findRefresh(node)
+        abandonDetail = after === undefined ? 'no button' : `disabled=${String(after.props.disabled)}`
+        if (after === undefined) abandonError = 'the header lost its refresh button'
+        else if (after.props.disabled === true) abandonError = 'the refresh button stayed disabled after the view changed mid-search'
+      }
+    }
+  }
+  replies['/index/search'] = normalSearch
+} catch (cause) {
+  abandonError = String(cause && cause.message ? cause.message : cause)
+}
+check('abandoning a search does not leave the refresh control disabled', abandonError === '', `${abandonError} | ${abandonDetail}`)
 
 // The hierarchy tab: supertypes on top, subtypes indented below, unresolved
 // names called out, and a click drills into a new hierarchy tab.
@@ -1087,6 +1206,7 @@ let pickerError = ''
 let pickerText = ''
 let pickedFqcn = ''
 let pickedFile = ''
+let pickedLine = null
 try {
   record.opened.length = 0
   const panel = await mount(panelBody.Component, panelProps)
@@ -1129,8 +1249,10 @@ try {
             const openedFile = record.opened.find((entry) => entry.kind === 'idea-file')
             pickedFqcn = openedFile && openedFile.params ? openedFile.params.fqcn : ''
             pickedFile = openedFile && openedFile.params ? String(openedFile.params.file || '') : ''
+            pickedLine = openedFile && openedFile.params ? openedFile.params.line : null
             if (pickedFqcn !== 'demo.HelloKid') pickerError = `opened ${pickedFqcn || 'nothing'} instead`
             else if (!pickedFile.endsWith('HelloKid.java')) pickerError = `opened ${pickedFile || 'no file'} instead`
+            else if (pickedLine !== 5) pickerError = `opened at line ${String(pickedLine)} instead of 5`
             else if (record.opened.some((entry) => entry.kind === 'idea-hierarchy')) pickerError = 'the pick opened a hierarchy tab'
             else if (nodes(node).some((candidate) => candidate.props && candidate.props['data-idea-picker'] === '1')) pickerError = 'the picker stayed open'
           }
@@ -1142,7 +1264,7 @@ try {
   pickerError = String(cause && cause.message ? cause.message : cause)
 }
 check('the show-implementations menu asks before opening a tab', pickerError === '', `${pickerError} | text=${pickerText.slice(-200)}`)
-check('the picker opens the chosen type as source', pickedFqcn === 'demo.HelloKid' && pickedFile.endsWith('HelloKid.java'), `${pickedFqcn} ${pickedFile}`)
+check('the picker opens the chosen type as source', pickedFqcn === 'demo.HelloKid' && pickedFile.endsWith('HelloKid.java') && pickedLine === 5, `${pickedFqcn} ${pickedFile}:${String(pickedLine)}`)
 
 // The graph is still reachable — from the picker row's own context menu, so
 // opening source by default did not take the hierarchy away.
@@ -1212,6 +1334,28 @@ try {
 }
 check('a healthy environment shows no banner', envClean === false, 'banner rendered without issues')
 check('a broken environment names the issue and its fix', /t:envTitle/.test(envShown) && /winget install/.test(envShown) && /t:env_cache/.test(envShown), envShown.slice(-200))
+
+// Enabling the plugin again on a page that still carries the sheet — a reload that
+// kept the DOM, a hot update — must replace it rather than stack a second copy.
+// Placed last with the headless check below: it re-applies the bundle.
+const staleSheet = globalThis.document.createElement('style')
+staleSheet.setAttribute('data-dsh-idea-plugin', 'scroll')
+staleSheet.textContent = '/* a sheet from an earlier enable */'
+globalThis.document.head.appendChild(staleSheet)
+let reapplyError = ''
+try {
+  bundle.apply(ctx)
+} catch (cause) {
+  reapplyError = String(cause && cause.message ? cause.message : cause)
+}
+const sheetsAfter = headChildren.filter((node) => node.attributes && node.attributes['data-dsh-idea-plugin'] === 'scroll')
+check(
+  're-enabling replaces a stale sheet instead of stacking one',
+  reapplyError === '' && sheetsAfter.length === 1 && sheetsAfter[0] !== staleSheet && staleSheet.parentNode === null,
+  reapplyError || `sheets=${sheetsAfter.length} staleAttached=${String(staleSheet.parentNode !== null)}`,
+)
+staleSheet.remove()
+headChildren.length = 0
 
 // Refusal path of the scroll skin: a host whose document has no `head` (an
 // embedded webview, an older shell) must keep a working panel instead of failing

@@ -384,7 +384,9 @@ hairline separator and tabular figures, and the row under the pointer is tinted.
 Scrollbars are drawn by the plugin rather than left to the host default: a 12px
 lane that is always reserved, a tinted track, and a solid rounded thumb that
 darkens on hover, so the right edge of a 4000-line file and the bottom edge of a
-long line are both obvious. The skin is scoped to the plugin's own scroll regions.
+long line are both obvious. A browser that only exposes the standard
+`scrollbar-width`/`scrollbar-color` properties gets a `thin` bar in the same
+colours. The skin is scoped to the plugin's own scroll regions.
 
 ### Git
 
