@@ -244,40 +244,45 @@ window.__ModuleLoader__.load({
     /**
      * Fans "focus the search box" out to the mounted panel. The shortcut runs in
      * `apply`, outside the panel's React tree, so the two meet here rather than
-     * through props.
-     * @type {{ version: number, listeners: Set<() => void> }}
+     * through props. A request that arrives while no panel is mounted (the
+     * shortcut opens a closed tab) sets `pending`, so the panel that mounts next
+     * catches up instead of silently landing on the default view.
+     * @type {{ version: number, pending: boolean, listeners: Set<() => void> }}
      */
-    const focusRequests = { version: 0, listeners: new Set() }
+    const focusRequests = { version: 0, pending: false, listeners: new Set() }
 
     /** Ask the mounted panel to switch to search and focus its input. */
     function requestSearchFocus() {
       focusRequests.version += 1
+      if (focusRequests.listeners.size === 0) focusRequests.pending = true
       for (const listener of focusRequests.listeners) listener()
     }
 
     /**
      * The same fan-out for Ctrl+E: the shortcut is registered in `apply`, the
      * recent list lives inside the mounted panel, so the two meet here.
-     * @type {{ version: number, listeners: Set<() => void> }}
+     * @type {{ version: number, pending: boolean, listeners: Set<() => void> }}
      */
-    const recentRequests = { version: 0, listeners: new Set() }
+    const recentRequests = { version: 0, pending: false, listeners: new Set() }
 
     /** Ask the mounted panel to switch to the recent-files view. */
     function requestRecentView() {
       recentRequests.version += 1
+      if (recentRequests.listeners.size === 0) recentRequests.pending = true
       for (const listener of recentRequests.listeners) listener()
     }
 
     /**
      * The same fan-out for double Shift: the gesture is a document listener in
      * `apply`, the merged view lives inside the mounted panel.
-     * @type {{ version: number, listeners: Set<() => void> }}
+     * @type {{ version: number, pending: boolean, listeners: Set<() => void> }}
      */
-    const everywhereRequests = { version: 0, listeners: new Set() }
+    const everywhereRequests = { version: 0, pending: false, listeners: new Set() }
 
     /** Ask the mounted panel to switch to search everywhere and focus its input. */
     function requestEverywhereView() {
       everywhereRequests.version += 1
+      if (everywhereRequests.listeners.size === 0) everywhereRequests.pending = true
       for (const listener of everywhereRequests.listeners) listener()
     }
 
@@ -1286,36 +1291,40 @@ window.__ModuleLoader__.load({
       const inputRef = React.useRef(null)
 
       // A Ctrl+Shift+N request opens the search view and focuses the box once painted.
-      React.useEffect(() => {
-        const listener = () => {
-          setView('search')
+      /**
+       * Subscribe this panel to a "show me view X" channel.
+       *
+       * A request can land before the panel exists: the shortcut opens a closed
+       * tab, and `openTab` mounts the panel *after* the fan-out ran, so it marks
+       * the channel `pending`. Subscribing picks that up once; a request made
+       * while a panel is mounted reaches that panel directly.
+       * @param {{ version: number, pending: boolean, listeners: Set<() => void> }} channel
+       * @param {string} target - view to switch to.
+       * @returns {() => void} unsubscribe.
+       */
+      const followRequests = (channel, target) => {
+        const apply = () => {
+          setView(target)
           setTimeout(() => { inputRef.current?.focus?.() }, 0)
         }
-        focusRequests.listeners.add(listener)
-        return () => { focusRequests.listeners.delete(listener) }
-      }, [])
+        channel.listeners.add(apply)
+        if (channel.pending) {
+          channel.pending = false
+          apply()
+        }
+        return () => { channel.listeners.delete(apply) }
+      }
+
+      // A Ctrl+Shift+N request opens the search view and focuses the box once painted.
+      React.useEffect(() => followRequests(focusRequests, 'search'), [])
 
       // Ctrl+E is the same hand-off for the recent list: switch view, then focus
       // its filter box so typing narrows the list immediately.
-      React.useEffect(() => {
-        const listener = () => {
-          setView('recent')
-          setTimeout(() => { inputRef.current?.focus?.() }, 0)
-        }
-        recentRequests.listeners.add(listener)
-        return () => { recentRequests.listeners.delete(listener) }
-      }, [])
+      React.useEffect(() => followRequests(recentRequests, 'recent'), [])
 
       // Double Shift (the IDEA gesture, bound in `apply`) lands on the merged
       // view with its box focused, so a user can type straight after the gesture.
-      React.useEffect(() => {
-        const listener = () => {
-          setView('everywhere')
-          setTimeout(() => { inputRef.current?.focus?.() }, 0)
-        }
-        everywhereRequests.listeners.add(listener)
-        return () => { everywhereRequests.listeners.delete(listener) }
-      }, [])
+      React.useEffect(() => followRequests(everywhereRequests, 'everywhere'), [])
 
       React.useEffect(() => {
         let alive = true

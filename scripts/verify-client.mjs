@@ -54,8 +54,10 @@ const React = {
     if (!changed) return undefined
     slot.ran = true
     slot.deps = deps
+    if (typeof instance.cleanups[index] === 'function') instance.cleanups[index]()
     const cleanup = effect()
-    return typeof cleanup === 'function' ? cleanup : undefined
+    instance.cleanups[index] = typeof cleanup === 'function' ? cleanup : undefined
+    return instance.cleanups[index]
   },
   useMemo(factory) {
     current.cursor += 1
@@ -250,9 +252,24 @@ function check(name, condition, detail) {
   }
 }
 
+/** Every mounted instance, so a test can unmount what earlier tests left open. */
+const mounted = []
+
+/** Run every pending effect cleanup, newest first (what closing a tab does). */
+function disposeAll() {
+  while (mounted.length > 0) mounted.pop().dispose()
+}
+
 /** Mount a component, let its effects settle, then re-render while state changes. */
 async function mount(Component, props, passes = 10) {
-  const instance = { hooks: [], fx: [], cursor: 0, dirty: false }
+  const instance = { hooks: [], fx: [], cleanups: [], cursor: 0, dirty: false }
+  instance.dispose = () => {
+    for (let index = instance.cleanups.length - 1; index >= 0; index -= 1) {
+      if (typeof instance.cleanups[index] === 'function') instance.cleanups[index]()
+      instance.cleanups[index] = undefined
+    }
+  }
+  mounted.push(instance)
   const settle = async () => {
     let rendered
     for (let pass = 0; pass < passes; pass += 1) {
@@ -268,9 +285,10 @@ async function mount(Component, props, passes = 10) {
     return rendered
   }
   try {
-    return { node: await settle(), settle, error: '' }
+    const node = await settle()
+    return { node, settle, error: '', dispose: instance.dispose }
   } catch (cause) {
-    return { node: null, settle, error: String(cause && cause.message ? cause.message : cause) }
+    return { node: null, settle, error: String(cause && cause.message ? cause.message : cause), dispose: instance.dispose }
   }
 }
 
@@ -747,6 +765,34 @@ try {
   everywhereError = String(cause && cause.message ? cause.message : cause)
 }
 check('double Shift opens the merged search everywhere view', everywhereError === '', `${everywhereError} | text=${everywhereText.slice(-240)} | opened=${String(everywhereOpened)}`)
+
+// The gesture can arrive while the panel is not mounted (a closed tab): the tab
+// opens after the request, so the panel must catch up on mount instead of
+// silently landing on the class view.
+let catchUpError = ''
+let catchUpText = ''
+try {
+  replies['/recent/list'] = {
+    root: 'D:/repo',
+    entries: [{ file: 'src/Recent.java', line: 3, name: 'Recent', fqcn: 'demo.Recent', kind: 'class' }],
+  }
+  // Close every open panel: the gesture now lands with no listener alive, the
+  // way it does when the sidebar tab is closed.
+  disposeAll()
+  dispatchKey({ key: 'Shift', shiftKey: true })
+  dispatchKey({ key: 'Shift', shiftKey: true })
+  const late = await mount(panelBody.Component, panelProps)
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  const finalNode = await late.settle()
+  catchUpText = text(finalNode)
+  const input = nodes(finalNode).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:everywherePlaceholder')
+  if (late.error !== '') catchUpError = late.error
+  else if (input === undefined) catchUpError = 'the panel opened on the class view after a double Shift with the tab closed'
+  else if (!catchUpText.includes('t:everywhereRecent')) catchUpError = 'the merged view rendered without its recent group'
+} catch (cause) {
+  catchUpError = String(cause && cause.message ? cause.message : cause)
+}
+check('a panel that mounts after the gesture still lands on the merged view', catchUpError === '', `${catchUpError} | text=${catchUpText.slice(-200)}`)
 
 // The hierarchy tab: supertypes on top, subtypes indented below, unresolved
 // names called out, and a click drills into a new hierarchy tab.
