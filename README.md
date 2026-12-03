@@ -290,8 +290,10 @@ per page and pages through the rest. When the current type has no match but othe
 types do, the panel says how many and offers to widen the filter.
 
 The panel keeps your place: opening a file in its own tab and coming back restores
-the view, the query, the type filter and the page, and re-runs the search, so the
-results are there again instead of an empty box.
+the view, the query, the type filter and the page, and paints the results it already
+fetched, so nothing is asked twice. The refresh button beside the tabs forgets that
+page and queries the host again, which is how a class added on disk shows up
+without retyping the query.
 
 ### Search Everywhere
 
@@ -347,15 +349,17 @@ the other lists. Only files opened through the panel are recorded.
 
 **Show implementations** on a class result opens a small filter box listing that
 type and each implementation in the workspace. Type to narrow it (plain substring
-or an abbreviation like `bdb`), `Up`/`Down` + `Enter` or a click opens the chosen
-type's hierarchy tab: its **supertypes** (what it `extends`/`implements`) and
-**every transitive subtype and implementation**, indented by depth. A type with no
-implementations — or an index that is still building — opens the hierarchy
-directly, exactly as before. Inside the tab a single click drills into that type's
-own hierarchy and a double click opens its source. Types outside the workspace
-(library classes) are listed as *not found in the workspace* rather than silently
-dropped, and a sealed interface's `permits` list is not counted as an `extends`
-clause.
+or an abbreviation like `bdb`), then `Up`/`Down` + `Enter` or a click opens **the
+chosen type's source** at its declaration line — the same destination as IDEA's
+*Go To Implementation*. The right-click menu on a row of that box opens the
+type's **hierarchy** tab instead: its **supertypes** (what it
+`extends`/`implements`) and **every transitive subtype and implementation**,
+indented by depth. A type with no implementations — or an index that is still
+building — opens the hierarchy directly. Inside the tab a single click drills into
+that type's own hierarchy and a double click opens its source. Types outside the
+workspace (library classes) are listed as *not found in the workspace* rather than
+silently dropped, and a sealed interface's `permits` list is not counted as an
+`extends` clause.
 
 The hierarchy comes from the declared `extends`/`implements` clauses the index
 already parses, so it needs no language server and costs nothing at query time.

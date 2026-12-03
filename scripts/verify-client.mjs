@@ -911,7 +911,8 @@ try {
 check('a panel that mounts after the gesture still lands on the merged view', catchUpError === '', `${catchUpError} | text=${catchUpText.slice(-200)}`)
 
 // Coming back to the panel: switching tabs unmounts it, and the panel is
-// supposed to restore the search the user left, not start over.
+// supposed to restore the search the user left — including its rows, without
+// asking the host the same question again.
 let memoryError = ''
 try {
   record.opened.length = 0
@@ -924,19 +925,46 @@ try {
     await first.settle()
     await new Promise((resolve) => setTimeout(resolve, 320))
     node = await first.settle()
+    const asked = record.requests.filter((entry) => entry.path === '/index/search').length
     first.dispose()
     const again = await mount(panelBody.Component, panelProps, 10, { keepState: true })
     node = await again.settle()
     await new Promise((resolve) => setTimeout(resolve, 320))
     node = await again.settle()
+    const askedAgain = record.requests.filter((entry) => entry.path === '/index/search').length
     const restored = nodes(node).find((candidate) => candidate.type === 'input')
-    if (restored === undefined || restored.props.value !== 'Hello') memoryError = `restored value ${restored && restored.props.value}`
+    if (asked === 0) memoryError = 'the first search never reached the host'
+    else if (restored === undefined || restored.props.value !== 'Hello') memoryError = `restored value ${restored && restored.props.value}`
     else if (!text(node).includes('HelloService')) memoryError = 'the results did not come back with the query'
+    else if (askedAgain !== asked) memoryError = `coming back re-ran the search (${asked} → ${askedAgain} requests)`
   }
 } catch (cause) {
   memoryError = String(cause && cause.message ? cause.message : cause)
 }
 check('a remounted panel restores the query and its results', memoryError === '', memoryError)
+
+// The refresh control must still reach the host, even though the same query is
+// remembered: that is the difference between "remembered" and "stale".
+let refreshError = ''
+try {
+  const panel = await mount(panelBody.Component, panelProps, 10, { keepState: true })
+  let node = await panel.settle()
+  const before = record.requests.filter((entry) => entry.path === '/index/search').length
+  const button = nodes(node).find((candidate) => candidate.type === 'button'
+    && (candidate.props.title === 't:refresh' || candidate.props['aria-label'] === 't:refresh'))
+  if (button === undefined) refreshError = 'no refresh button'
+  else {
+    button.props.onClick()
+    await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    node = await panel.settle()
+    const after = record.requests.filter((entry) => entry.path === '/index/search').length
+    if (after !== before + 1) refreshError = `refresh did not re-run the query (${before} → ${after})`
+  }
+} catch (cause) {
+  refreshError = String(cause && cause.message ? cause.message : cause)
+}
+check('the refresh control re-runs a remembered query', refreshError === '', refreshError)
 
 // The hierarchy tab: supertypes on top, subtypes indented below, unresolved
 // names called out, and a click drills into a new hierarchy tab.
@@ -972,6 +1000,7 @@ check('clicking a subtype drills into another hierarchy tab', drilled)
 let pickerError = ''
 let pickerText = ''
 let pickedFqcn = ''
+let pickedFile = ''
 try {
   record.opened.length = 0
   const panel = await mount(panelBody.Component, panelProps)
@@ -1009,9 +1038,14 @@ try {
           else {
             row.props.onClick()
             node = await panel.settle()
-            const openedTab = record.opened.find((entry) => entry.kind === 'idea-hierarchy')
-            pickedFqcn = openedTab && openedTab.params ? openedTab.params.fqcn : ''
+            // Picking a row opens that class's source, the way IDEA's Go To
+            // Implementation lands on the implementation, not on another graph.
+            const openedFile = record.opened.find((entry) => entry.kind === 'idea-file')
+            pickedFqcn = openedFile && openedFile.params ? openedFile.params.fqcn : ''
+            pickedFile = openedFile && openedFile.params ? String(openedFile.params.file || '') : ''
             if (pickedFqcn !== 'demo.HelloKid') pickerError = `opened ${pickedFqcn || 'nothing'} instead`
+            else if (!pickedFile.endsWith('HelloKid.java')) pickerError = `opened ${pickedFile || 'no file'} instead`
+            else if (record.opened.some((entry) => entry.kind === 'idea-hierarchy')) pickerError = 'the pick opened a hierarchy tab'
             else if (nodes(node).some((candidate) => candidate.props && candidate.props['data-idea-picker'] === '1')) pickerError = 'the picker stayed open'
           }
         }
@@ -1022,7 +1056,51 @@ try {
   pickerError = String(cause && cause.message ? cause.message : cause)
 }
 check('the show-implementations menu asks before opening a tab', pickerError === '', `${pickerError} | text=${pickerText.slice(-200)}`)
-check('the picker opens the chosen type', pickedFqcn === 'demo.HelloKid', pickedFqcn)
+check('the picker opens the chosen type as source', pickedFqcn === 'demo.HelloKid' && pickedFile.endsWith('HelloKid.java'), `${pickedFqcn} ${pickedFile}`)
+
+// The graph is still reachable — from the picker row's own context menu, so
+// opening source by default did not take the hierarchy away.
+let pickerMenuError = ''
+let pickerMenuFqcn = ''
+try {
+  record.opened.length = 0
+  const panel = await mount(panelBody.Component, panelProps)
+  let node = await panel.settle()
+  const box = nodes(node).find((candidate) => candidate.type === 'input')
+  box.props.onChange({ target: { value: 'Hello' } })
+  await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  node = await panel.settle()
+  const target = nodes(node).find((candidate) => candidate.type === 'button'
+    && typeof candidate.props.onContextMenu === 'function'
+    && text(candidate).includes('Hello'))
+  target.props.onContextMenu({ preventDefault() {}, clientX: 20, clientY: 20 })
+  node = await panel.settle()
+  const action = nodes(node).find((candidate) => candidate.type === 'button' && text(candidate).includes('t:hierarchyAction'))
+  action.props.onClick()
+  node = await panel.settle()
+  const filter = nodes(node).find((candidate) => candidate.type === 'input' && candidate.props['aria-label'] === 't:pickerPlaceholder')
+  filter.props.onChange({ target: { value: 'kid' } })
+  node = await panel.settle()
+  const row = nodes(node).find((candidate) => candidate.type === 'button' && String(candidate.props.title || '').includes('demo.HelloKid'))
+  if (row === undefined) pickerMenuError = 'filtering did not narrow to HelloKid'
+  else {
+    row.props.onContextMenu({ preventDefault() {}, clientX: 20, clientY: 20 })
+    node = await panel.settle()
+    const item = nodes(node).find((candidate) => candidate.type === 'button' && text(candidate).includes('t:hierarchyAction'))
+    if (item === undefined) pickerMenuError = 'the picker row has no hierarchy item'
+    else {
+      item.props.onClick()
+      node = await panel.settle()
+      const openedTab = record.opened.find((entry) => entry.kind === 'idea-hierarchy')
+      pickerMenuFqcn = openedTab && openedTab.params ? openedTab.params.fqcn : ''
+      if (pickerMenuFqcn !== 'demo.HelloKid') pickerMenuError = `opened ${pickerMenuFqcn || 'nothing'} instead`
+    }
+  }
+} catch (cause) {
+  pickerMenuError = String(cause && cause.message ? cause.message : cause)
+}
+check('a picker row still offers its hierarchy', pickerMenuError === '', pickerMenuError)
 
 // Environment check: a healthy install says nothing, a broken one says what and
 // how to fix it — the difference between "empty panel" and "install git".

@@ -65,8 +65,8 @@ window.__ModuleLoader__.load({
      * What the panel showed when its tab was last active. The pane remounts a tab
      * body when you switch back to it (opening a file is enough), which would
      * otherwise drop the query and land you on an empty search view. Only the
-     * inputs live here: results are fetched again from the same query on mount, so
-     * no host data is persisted in the browser.
+     * inputs live here; the rows of the last class search live in `searchMemory`,
+     * so nothing is written to disk.
      */
     const panelMemory = {
       view: 'search',
@@ -82,6 +82,41 @@ window.__ModuleLoader__.load({
       textQuery: '',
       textCase: false,
       textRegex: false,
+    }
+
+    /**
+     * The last answered class search, so going back to the panel paints the rows
+     * the user already waited for instead of asking the host the same question
+     * again. `key` is the question (session, query, filter, page, page size) and
+     * `root` the workspace it was answered for; a mismatch on either side is a
+     * miss and falls through to a real search.
+     *
+     * Only one page is kept: the panel shows one page at a time, and a session
+     * can walk through many queries, so an unbounded map would be a leak. An
+     * explicit refresh forgets it (see `refresh`).
+     */
+    const searchMemory = {
+      key: '',
+      root: '',
+      data: null,
+      results: [],
+      total: 0,
+      otherKinds: 0,
+    }
+
+    /** The identity of one class-search question. */
+    function searchKeyOf(parts) {
+      return parts.map((part) => String(part ?? '')).join('\u0000')
+    }
+
+    /** Drop the remembered page, so the next effect run reaches the host. */
+    function forgetSearchMemory() {
+      searchMemory.key = ''
+      searchMemory.root = ''
+      searchMemory.data = null
+      searchMemory.results = []
+      searchMemory.total = 0
+      searchMemory.otherKinds = 0
     }
 
     /**
@@ -1613,6 +1648,11 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [sessionId])
 
+      // The identity of the class search these states belong to. It leaves out the
+      // workspace root on purpose: the root is still unknown on the first render
+      // after a remount, and the remembered page already carries its own root.
+      const searchKey = searchKeyOf([sessionId, query, kindFilter, page, pageSize])
+
       // Debounced search; a stale index keeps answering while the host
       // reconciles in the background, so the list is refreshed when that lands.
       React.useEffect(() => {
@@ -1620,6 +1660,19 @@ window.__ModuleLoader__.load({
         if (query.trim() === '') {
           setResults([])
           setIndex(null)
+          return undefined
+        }
+        // Coming back to the panel must not repeat a query the user already
+        // waited for: the remembered page answers it, when it is the same
+        // question for the same workspace. A refresh empties it (see `refresh`).
+        if (searchMemory.key === searchKey && searchMemory.data !== null
+          && searchMemory.data.rebuilding !== true
+          && (root === '' || root === searchMemory.root)) {
+          setIndex(searchMemory.data)
+          setResults(searchMemory.results)
+          setTotal(searchMemory.total)
+          setOtherKinds(searchMemory.otherKinds)
+          setSearching(false)
           return undefined
         }
         let alive = true
@@ -1638,21 +1691,31 @@ window.__ModuleLoader__.load({
             if (!alive) return
             setIndex(data)
             if (data.state === 'ready') {
-              setResults(data.results ?? [])
-              setTotal(data.total ?? 0)
-              setActive(0)
+              const rows = Array.isArray(data.results) ? data.results : []
+              const total = Number(data.total ?? 0)
+              let otherKinds = 0
               // An empty filtered page is usually "the type filter is too narrow",
               // so count the unfiltered matches and offer to widen it.
-              if (data.total === 0 && kindFilter !== '') {
+              if (total === 0 && kindFilter !== '') {
                 try {
                   const wide = await post('/index/search', { ...ask, query, offset: 0, limit: 1 })
-                  if (alive) setOtherKinds(Number(wide.total ?? 0))
+                  if (!alive) return
+                  otherKinds = Number(wide.total ?? 0)
                 } catch {
-                  if (alive) setOtherKinds(0)
+                  otherKinds = 0
                 }
-              } else if (alive) {
-                setOtherKinds(0)
               }
+              if (!alive) return
+              setResults(rows)
+              setTotal(total)
+              setActive(0)
+              setOtherKinds(otherKinds)
+              searchMemory.key = searchKey
+              searchMemory.root = root
+              searchMemory.data = data
+              searchMemory.results = rows
+              searchMemory.total = total
+              searchMemory.otherKinds = otherKinds
               if (data.rebuilding === true) timer = setTimeout(() => { void run() }, BUILD_POLL_MS)
             } else {
               setResults([])
@@ -2194,9 +2257,10 @@ window.__ModuleLoader__.load({
 
       /**
        * Right-click → "Show implementations": ask the host for the type's
-       * subtypes and let the user narrow them in a small filter box first. When
-       * there is nothing to choose from — or the index is still building — the
-       * hierarchy tab is the better answer, so that path opens directly.
+       * subtypes and let the user narrow them in a small filter box first, then
+       * open the chosen implementation's source. When there is nothing to choose
+       * from — or the index is still building — the hierarchy tab is the better
+       * answer, so that path opens directly.
        */
       async function showHierarchy(entry) {
         const subject = { name: String(entry?.name || ''), fqcn: String(entry?.fqcn || '') }
@@ -2216,8 +2280,8 @@ window.__ModuleLoader__.load({
           openHierarchy(entry)
           return
         }
-        // The subject stays the first row: picking it is the old "show hierarchy"
-        // behaviour, so the direct jump is one keystroke away, not a lost feature.
+        // The subject stays the first row, so picking the class the user
+        // right-clicked opens its own source instead of a graph of itself.
         setPicker({ subject, items: [entry, ...subtypes], query: '', active: 0 })
       }
 
@@ -2226,8 +2290,28 @@ window.__ModuleLoader__.load({
         setPicker(null)
       }
 
-      /** Open the hierarchy tab of the type the user picked. */
+      /**
+       * Open the class the user picked as source, at its declaration line.
+       * IDEA's Go To Implementation lands on the implementation's code, which is
+       * what the right-click flow is for; the hierarchy of the same type stays
+       * one context-menu click away in the picker itself.
+       */
       function openPickerItem(item) {
+        if (item === null || item === undefined) return
+        setPicker(null)
+        if (typeof item.file === 'string' && item.file !== '') {
+          openEntry({ file: item.file, line: item.line, name: item.name, fqcn: item.fqcn, kind: item.kind })
+          return
+        }
+        // A row without a file (a stale cache entry) still has a hierarchy.
+        openHierarchy({ name: item.name, fqcn: item.fqcn, file: item.file, line: item.line, kind: item.kind })
+      }
+
+      /**
+       * A picker row's hierarchy, reached from the row's context menu: the pick
+       * itself opens source now, so the graph needs its own door.
+       */
+      function showPickerHierarchy(item) {
         if (item === null || item === undefined) return
         setPicker(null)
         openHierarchy({ name: item.name, fqcn: item.fqcn, file: item.file, line: item.line, kind: item.kind })
@@ -2285,6 +2369,9 @@ window.__ModuleLoader__.load({
           void loadGit()
           return
         }
+        // The remembered page would otherwise answer this "refresh" from the
+        // browser cache, which is exactly what the user asked it not to do.
+        forgetSearchMemory()
         setNonce((current) => current + 1)
       }
 
@@ -2324,6 +2411,18 @@ window.__ModuleLoader__.load({
             ? h('span', { style: styles.count }, String(recent.length))
             : null,
         ),
+        h('span', { style: { flex: '1 1 auto' } }),
+        // An explicit refresh is the way past the remembered search page: it
+        // forgets the cache and asks the host again, so a class added on disk
+        // shows up without editing the query.
+        h('button', {
+          type: 'button',
+          style: styles.iconButton,
+          title: t('refresh'),
+          'aria-label': t('refresh'),
+          disabled: searching,
+          onClick: refresh,
+        }, h(Icon, { name: 'refresh', size: 12 })),
       )
 
       // Search, files, recent and the merged view share one input shell; only the
@@ -3282,6 +3381,13 @@ window.__ModuleLoader__.load({
                   else setPicker((current) => current === null ? current : { ...current, active: at })
                 },
                 onDoubleClick: () => { openPickerItem(item) },
+                onContextMenu: (event) => {
+                  open(event, [
+                    menuItem(t('openInTab'), () => { openPickerItem(item) }),
+                    menuItem(t('hierarchyAction'), () => { showPickerHierarchy(item) }),
+                    menuItem(t('copyFqcn'), () => { copyEntry(item.fqcn, t('copyFqcn')) }),
+                  ])
+                },
               },
                 h('span', { style: { ...styles.badge, color: colors.fg, background: colors.bg, borderColor: colors.border } }, kindLetter(item.kind)),
                 h('span', { style: { ...styles.fileText, flex: '1 1 auto', minWidth: 0 } },
@@ -3932,6 +4038,7 @@ window.__ModuleLoader__.load({
         panelMemory.textQuery = ''
         panelMemory.textCase = false
         panelMemory.textRegex = false
+        forgetSearchMemory()
       },
       apply(ctx) {
         hostContext = ctx
@@ -3988,7 +4095,7 @@ window.__ModuleLoader__.load({
               hierarchyTruncated: '子类型太多，只列出了前 500 个',
               pickerPlaceholder: '按类名模糊过滤，如 bdb',
               pickerEmpty: '没有匹配的实现类',
-              pickerHint: '↑↓ 选择 · Enter 打开继承层级 · Esc 关闭',
+              pickerHint: '↑↓ 选择 · Enter 打开源码 · 右键看继承层级 · Esc 关闭',
               gitTab: 'Git',
               searchPlaceholder: '输入类名，如 OrderService / Shop-CommerceOrder',
               searchHint: '支持类名、包名/路径片段与驼峰缩写，用 - 或 / 组合（Ctrl+Shift+N 打开）',
@@ -4137,7 +4244,7 @@ window.__ModuleLoader__.load({
               hierarchyTruncated: 'Too many subtypes; only the first 500 are listed',
               pickerPlaceholder: 'Filter by type name, e.g. bdb',
               pickerEmpty: 'No matching implementation',
-              pickerHint: '↑↓ to move · Enter to open the hierarchy · Esc to close',
+              pickerHint: '↑↓ to move · Enter opens the source · right-click for the hierarchy · Esc to close',
               gitTab: 'Git',
               searchPlaceholder: 'Type a class name, e.g. OrderService / Shop-CommerceOrder',
               searchHint: 'Name, package/path fragment or camel-case initials; combine with - or / (Ctrl+Shift+N opens)',

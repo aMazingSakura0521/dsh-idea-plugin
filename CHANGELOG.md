@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Show implementations now opens source.** Picking a row in the filter box opens
+  the chosen type's file at its declaration line, the same destination as IDEA's
+  *Go To Implementation*; it no longer pushes a graph of that type. The hierarchy is
+  still one right-click away: the row's context menu offers *Show implementations*
+  again for the graph, plus *Open in tab* and *Copy FQCN*.
+- **Coming back to the panel no longer re-runs the class search.** The last answered
+  page is remembered in memory (query, type filter, page, page size, workspace), so
+  remounting the panel or switching views paints the rows already fetched instead of
+  asking the host again. A new refresh button at the right of the tab strip forgets
+  that page and queries the host, which is how a class added on disk appears without
+  retyping the query.
+
 ## [1.1.0] — 2026-12-03
 
 ### Added
