@@ -1,0 +1,77 @@
+# Architecture contracts — agent reference
+
+Read this before changing a route, the indexer, Git handling or the panel.
+Rationale for these seams lives in `docs/DESIGN.md`; this file is the rule set.
+
+## Two halves, one prefix
+
+The browser half never touches the filesystem, Git or the index. It posts JSON to
+`/dsh-idea-plugin/api/<route>` and renders the reply. Every route is registered
+through `connection.requestRejection` and fails closed when the service is absent.
+
+| Route | Purpose |
+|---|---|
+| `/health` | package/plugin/router identity, so the panel can prove it reached its host |
+| `/env/check` | what this install is missing (parser, git, watch support) and the fix |
+| `/scan` | workspace file counts and sizes, used by the empty state |
+| `/git/status` · `/git/modules` · `/git/log` · `/git/diff` | read-only Git explorer |
+| `/index/status` · `/index/start` | index lifecycle and cold-start trigger |
+| `/index/search` | class/interface/enum/annotation search, scored, paged |
+| `/index/files` | path search over the walked tree, paged |
+| `/index/preview` · `/index/file` | fenced file reads for the preview pane and the file tab |
+| `/index/hierarchy` | supertypes, transitive subtypes, unresolved parents |
+| `/recent/list` · `/recent/touch` | recent-files store beside the index cache |
+
+### Route rules
+
+1. Validate the body; throw `ApiError(code, message, status)` (default 400) for
+   user mistakes, `GitError(code, message, status)` for Git failures. Codes are
+   stable `IDEA_*` / `IDEA_GIT_*` strings the panel shows verbatim.
+2. Resolve the workspace with `resolveRoot(ctx, body)` — never trust a raw path.
+3. Keep replies boringly shaped: one documented object; lists carry
+   `total/offset/limit`; no host paths beyond what the panel displays.
+4. A new route gets a host check for success **and** for its refusal path.
+
+## Index
+
+- Per workspace root; `.java` files parsed with `java-parser`, regex fallback when
+  the parser fails (entries marked `via: 'regex'`).
+- Cache: `%LOCALAPPDATA%\dsh-idea-plugin\index` on Windows,
+  `$XDG_CACHE_HOME`/`~/.cache` elsewhere. `recent.json` sits beside it.
+- **Any change to the entry shape or extraction semantics bumps `CACHE_VERSION`.**
+  A stale cache that lacks a field fails silently in the UI.
+- Caps are deliberate: 400,000 files, 1 MiB / 4000 lines per read, 500 hierarchy
+  subtypes, 16 depth levels, 60 recent files per root, 50 roots.
+- `fs.watch` is recursive on Windows/macOS; Linux polls. One long-lived watcher,
+  never two.
+
+## Hierarchy
+
+Built from declared `extends`/`implements` clauses only (`permits` is skipped).
+Supertypes resolve by fqcn, then package match, then a unique simple name; anything
+else is reported as unresolved rather than dropped. The reverse-edge graph is
+memoised against the current entries array identity. There is no method-level
+override matching and no call-site type inference — do not pretend otherwise in UI
+copy.
+
+## Executables
+
+`lib/executables.js` resolves `git`: row config `gitPath` → `DSH_IDEA_GIT` → PATH
+(`PATHEXT` on Windows) → known install directories. Memoised, retried once on
+`ENOENT`. Never call `execFile('git', …)` directly; go through `lib/git.js`, which
+uses the resolver, hardens the environment (`GIT_TERMINAL_PROMPT=0`,
+`GIT_OPTIONAL_LOCKS=0`, `GIT_PAGER=cat`, `LC_ALL=C.UTF-8`) and reports
+`IDEA_GIT_MISSING` with a fix hint.
+
+## Browser half
+
+- Everything mounts through `ctx.slots`, `ctx.sidebarRightTabs`, `ctx.sidebarRight`
+  and `ctx.shortcuts`, each inside `ctx.effect` so disabling the plugin leaves
+  nothing behind.
+- Shortcuts fan out through request channels. If a shortcut can open a closed tab,
+  the channel sets `pending` and the panel catches up on mount — never assume a
+  mounted listener exists.
+- Styling comes from the theme tokens (`--dsw-alias-*`, `--ds-font-*`) and the
+  `styles` table in `client.js`; the panel follows light and dark themes and a
+  narrow sidebar.
+- Keyboard paths are part of the contract: `↑/↓`, `Enter`, `Esc`, header segments.
