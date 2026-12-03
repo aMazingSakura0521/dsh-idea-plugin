@@ -38,6 +38,8 @@ window.__ModuleLoader__.load({
     /** Page sizes the result list offers; the host accepts up to 500 per page. */
     const PAGE_SIZES = [50, 100, 200, 500]
     const DEFAULT_PAGE_SIZE = 100
+    /** How many entries the recent-files view asks the host for. */
+    const RECENT_KEPT = 60
     /** Declaration-kind tabs above the results, in the order they are shown. */
     const KIND_FILTERS = ['class', 'interface', 'enum', 'annotation']
     /** How long the result list waits before fetching the preview of a new row. */
@@ -211,6 +213,19 @@ window.__ModuleLoader__.load({
     function requestSearchFocus() {
       focusRequests.version += 1
       for (const listener of focusRequests.listeners) listener()
+    }
+
+    /**
+     * The same fan-out for Ctrl+E: the shortcut is registered in `apply`, the
+     * recent list lives inside the mounted panel, so the two meet here.
+     * @type {{ version: number, listeners: Set<() => void> }}
+     */
+    const recentRequests = { version: 0, listeners: new Set() }
+
+    /** Ask the mounted panel to switch to the recent-files view. */
+    function requestRecentView() {
+      recentRequests.version += 1
+      for (const listener of recentRequests.listeners) listener()
     }
 
     /** POST one JSON request to the host half and unwrap its error shape. */
@@ -482,6 +497,7 @@ window.__ModuleLoader__.load({
         arrow: [{ d: 'M5 8h6' }, { d: 'M8.5 5.5 11 8l-2.5 2.5' }],
         close: [{ d: 'M4.5 4.5 11.5 11.5' }, { d: 'M11.5 4.5 4.5 11.5' }],
         alert: [{ d: 'M8 2.5 14 13.5H2Z' }, { d: 'M8 6.5v3' }, { c: [8, 11.6, 0.5] }],
+        clock: [{ d: 'M8 2.5a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11Z' }, { d: 'M8 5.5V8l2.2 1.4' }],
       }
       const list = shapes[props && props.name ? props.name : 'file'] || shapes.file
       return h('svg', {
@@ -1185,6 +1201,14 @@ window.__ModuleLoader__.load({
       const [filePreviewBusy, setFilePreviewBusy] = React.useState(false)
       const [fileTruncated, setFileTruncated] = React.useState(false)
 
+      // "Recent files" state. The host owns the order; this view only filters it.
+      const [recent, setRecent] = React.useState([])
+      const [recentQuery, setRecentQuery] = React.useState('')
+      const [recentActive, setRecentActive] = React.useState(0)
+      const [recentPreview, setRecentPreview] = React.useState(null)
+      const [recentPreviewBusy, setRecentPreviewBusy] = React.useState(false)
+      const [recentBusy, setRecentBusy] = React.useState(false)
+
       // Git state.
       const [repo, setRepo] = React.useState(null)
       const [selected, setSelected] = React.useState('')
@@ -1208,6 +1232,17 @@ window.__ModuleLoader__.load({
         }
         focusRequests.listeners.add(listener)
         return () => { focusRequests.listeners.delete(listener) }
+      }, [])
+
+      // Ctrl+E is the same hand-off for the recent list: switch view, then focus
+      // its filter box so typing narrows the list immediately.
+      React.useEffect(() => {
+        const listener = () => {
+          setView('recent')
+          setTimeout(() => { inputRef.current?.focus?.() }, 0)
+        }
+        recentRequests.listeners.add(listener)
+        return () => { recentRequests.listeners.delete(listener) }
       }, [])
 
       React.useEffect(() => {
@@ -1423,6 +1458,64 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [fileActive, fileResults, view, root, sessionId])
 
+      // Recent files are host state (they outlive the page), so opening the view
+      // re-reads the list instead of trusting a copy from the last visit.
+      React.useEffect(() => {
+        if (view !== 'recent') return undefined
+        let alive = true
+        setRecentBusy(true)
+        post('/recent/list', { root, sessionId, limit: RECENT_KEPT })
+          .then((data) => {
+            if (!alive) return
+            setRecent(Array.isArray(data.entries) ? data.entries : [])
+            setRecentActive(0)
+          })
+          .catch((cause) => { if (alive) setError(String(cause.message || cause)) })
+          .finally(() => { if (alive) setRecentBusy(false) })
+        return () => { alive = false }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [view, root, sessionId, nonce])
+
+      /** The host's MRU order, narrowed by the box; matching spans name and path. */
+      const recentShown = React.useMemo(() => {
+        const needle = recentQuery.trim().toLowerCase()
+        if (needle === '') return recent
+        return recent.filter((entry) => {
+          const hay = `${entry.name ?? ''} ${entry.fqcn ?? ''} ${entry.file ?? ''}`.toLowerCase()
+          return hay.includes(needle)
+        })
+      }, [recent, recentQuery])
+
+      // The same preview seat the other lists use, so a recent row shows its code
+      // without opening it.
+      React.useEffect(() => {
+        if (view !== 'recent') return undefined
+        const entry = recentShown[recentActive]
+        if (entry === undefined) {
+          setRecentPreview(null)
+          return undefined
+        }
+        let alive = true
+        setRecentPreviewBusy(true)
+        const timer = setTimeout(() => {
+          post('/index/preview', { root, sessionId, file: entry.file, line: entry.line })
+            .then((data) => {
+              if (!alive) return
+              setRecentPreview({
+                entry: { file: entry.file, line: entry.line, name: entry.name || splitPath(entry.file).name },
+                data,
+              })
+            })
+            .catch(() => { if (alive) setRecentPreview(null) })
+            .finally(() => { if (alive) setRecentPreviewBusy(false) })
+        }, PREVIEW_DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [recentActive, recentShown, view, root, sessionId])
+
       // IDEA behaviour: the root is announced as soon as the panel opens, so a
       // cold index builds in the background even before the first keystroke.
       React.useEffect(() => {
@@ -1455,6 +1548,7 @@ window.__ModuleLoader__.load({
           fqcn: entry.fqcn,
           kind: entry.kind,
         }
+        rememberRecent(entry)
         const token = rememberFile(payload)
         right.openTab(FILE_KIND, { params: { ...payload, token } })
       }
@@ -1503,8 +1597,46 @@ window.__ModuleLoader__.load({
         const right = hostContext?.sidebarRight
         if (right === undefined) return
         const payload = { root, sessionId, file: hit.file, line: 1, className: '', fqcn: '', kind: '' }
+        rememberRecent({ file: hit.file, line: 1, name: splitPath(hit.file).name })
         const token = rememberFile(payload)
         right.openTab(FILE_KIND, { params: { ...payload, token } })
+      }
+
+      /**
+       * Record one open in the host's MRU list. Failure is invisible on purpose:
+       * losing a history entry must never interrupt opening a file.
+       */
+      function rememberRecent(entry, atRoot = root) {
+        void post('/recent/touch', {
+          root: atRoot,
+          sessionId,
+          entry: {
+            file: entry.file,
+            line: entry.line ?? 1,
+            name: entry.name ?? '',
+            fqcn: entry.fqcn ?? '',
+            kind: entry.kind ?? '',
+          },
+        }).catch(() => {})
+      }
+
+      /** Open a recent row: it is a declaration hit, so the class path reuses it. */
+      function openRecent(entry) {
+        if (entry === undefined) return
+        openEntry(entry)
+      }
+
+      function onRecentKey(event) {
+        if (event.key === 'ArrowDown' && recentShown.length > 0) {
+          event.preventDefault()
+          setRecentActive((current) => Math.min(current + 1, recentShown.length - 1))
+        } else if (event.key === 'ArrowUp' && recentShown.length > 0) {
+          event.preventDefault()
+          setRecentActive((current) => Math.max(current - 1, 0))
+        } else if (event.key === 'Enter') {
+          event.preventDefault()
+          openRecent(recentShown[recentActive])
+        }
       }
 
       function onFileKey(event) {
@@ -1529,6 +1661,9 @@ window.__ModuleLoader__.load({
         if (right === undefined) return
         const base = repo !== null && typeof repo.repo === 'string' && repo.repo !== '' ? repo.repo : root
         const payload = { root: base, sessionId, file: change.path, line: 1, className: '', fqcn: '', kind: '' }
+        // The MRU is keyed by the workspace root; a repository nested below it
+        // would file the entry under a root the recent view never reads.
+        if (base === root) rememberRecent({ file: change.path, line: 1, name: splitPath(change.path).name })
         const token = rememberFile(payload)
         right.openTab(FILE_KIND, { params: { ...payload, token } })
       }
@@ -1555,41 +1690,54 @@ window.__ModuleLoader__.load({
         h('div', { style: styles.segmented },
           segmentButton(view === 'files', t('filesTab'), () => setView('files')),
           segmentButton(view === 'search', t('searchTab'), () => setView('search')),
+          segmentButton(view === 'recent', t('recentTab'), () => setView('recent')),
           segmentButton(view === 'git',
             t('gitTab'),
             () => setView('git')),
           repo !== null && repo.isRepo && view === 'git' && repo.changes.length > 0
             ? h('span', { style: styles.count }, String(repo.changes.length))
             : null,
+          view === 'recent' && recent.length > 0
+            ? h('span', { style: styles.count }, String(recent.length))
+            : null,
         ),
       )
 
-      const inputRow = (view === 'search' || view === 'files')
+      // Search, files and recent share one input shell; only the value, the
+      // placeholder and the key handler differ per view.
+      const inputModel = view === 'files'
+        ? { placeholder: t('filePlaceholder'), value: fileQuery, change: changeFileQuery, keys: onFileKey }
+        : view === 'recent'
+          ? {
+              placeholder: t('recentPlaceholder'),
+              value: recentQuery,
+              change: (text) => { setRecentQuery(text); setRecentActive(0) },
+              keys: onRecentKey,
+            }
+          : { placeholder: t('searchPlaceholder'), value: query, change: changeQuery, keys: onSearchKey }
+
+      const inputRow = (view === 'search' || view === 'files' || view === 'recent')
         ? h('div', { style: styles.inputRow },
             h('div', { style: styles.inputShell },
               h(Icon, { name: 'search', size: 13 }),
               h('input', {
                 style: styles.input,
-                placeholder: view === 'files' ? t('filePlaceholder') : t('searchPlaceholder'),
-                value: view === 'files' ? fileQuery : query,
+                placeholder: inputModel.placeholder,
+                value: inputModel.value,
                 spellCheck: false,
                 ref: inputRef,
-                'aria-label': view === 'files' ? t('filePlaceholder') : t('searchPlaceholder'),
-                onChange: (event) => {
-                  if (view === 'files') changeFileQuery(event.target.value)
-                  else changeQuery(event.target.value)
-                },
-                onKeyDown: view === 'files' ? onFileKey : onSearchKey,
+                'aria-label': inputModel.placeholder,
+                onChange: (event) => { inputModel.change(event.target.value) },
+                onKeyDown: inputModel.keys,
               }),
-              (view === 'files' ? fileQuery : query).length > 0
+              inputModel.value.length > 0
                 ? h('button', {
                     type: 'button',
                     style: { ...styles.iconButton, width: '20px', height: '20px', color: LABEL_3 },
                     title: t('clear'),
                     'aria-label': t('clear'),
                     onClick: () => {
-                      if (view === 'files') changeFileQuery('')
-                      else changeQuery('')
+                      inputModel.change('')
                       inputRef.current?.focus?.()
                     },
                   }, h(Icon, { name: 'close', size: 12 }))
@@ -1826,6 +1974,53 @@ window.__ModuleLoader__.load({
           ),
         ),
         pagerBar(filePage, filePages, fileTotal, setFilePage, filePageSize, chooseFilePageSize),
+      )
+
+      // ----- recent view -------------------------------------------------
+      const recentRows = recentShown.map((entry, at) => {
+        const parts = splitPath(entry.file)
+        const active = at === recentActive
+        return h('button', {
+          key: entry.file,
+          type: 'button',
+          style: { ...styles.row, ...(active ? styles.rowActive : null) },
+          title: entry.fqcn === '' ? entry.file : entry.fqcn,
+          onClick: () => { setRecentActive(at) },
+          onDoubleClick: () => { openRecent(entry) },
+          onContextMenu: (event) => {
+            open(event, [
+              menuItem(t('openInTab'), () => { openRecent(entry) }),
+              menuItem(t('copyPath'), () => { copyEntry(entry.file, t('copyPath')) }),
+            ])
+          },
+        },
+          fileTypeTile(parts.name),
+          h('span', { style: styles.fileText },
+            h('span', { style: styles.fileName }, parts.name === '' ? entry.fqcn : parts.name),
+            h('span', { style: styles.fileDir }, parts.dir === '' ? `:${entry.line}` : `${parts.dir}:${entry.line}`),
+          ),
+        )
+      })
+
+      const recentEmpty = recentQuery.trim() === ''
+        ? h('div', { style: styles.centered },
+            h('span', { style: { color: LABEL_3, opacity: '0.9' } }, h(Icon, { name: 'clock', size: 22 })),
+            h('span', { style: styles.centeredTitle }, t('emptyRecentTitle')),
+            h('span', { style: styles.centeredText }, t('recentHint')),
+          )
+        : h('div', { style: styles.hint }, recentBusy ? t('recentBusy') : t('noRecent'))
+
+      const buildRecentView = () => h(React.Fragment, null,
+        h('div', { style: styles.splitRow },
+          h('div', { style: styles.resultsCol },
+            recentShown.length === 0
+              ? recentEmpty
+              : h('div', { style: styles.scroll }, h('div', { style: styles.list }, ...recentRows)),
+          ),
+          h('div', { style: styles.previewCol },
+            PreviewPane({ t, preview: recentPreview, busy: recentPreviewBusy, onOpen: () => { openRecent(recentShown[recentActive]) } }),
+          ),
+        ),
       )
 
       // ----- git view ----------------------------------------------------
@@ -2196,7 +2391,13 @@ window.__ModuleLoader__.load({
       // pane blank. Catch it here instead and say what went wrong on screen.
       const viewBody = (() => {
         try {
-          return view === 'git' ? buildGitView() : view === 'files' ? buildFilesView() : buildSearchView()
+          return view === 'git'
+            ? buildGitView()
+            : view === 'files'
+              ? buildFilesView()
+              : view === 'recent'
+                ? buildRecentView()
+                : buildSearchView()
         } catch (failure) {
           const message = String(failure && failure.message ? failure.message : failure)
           report(`${view} view`, failure)
@@ -2603,6 +2804,13 @@ window.__ModuleLoader__.load({
               fileHint: '按文件名优先、路径其次匹配整个工程，双击打开代码（与类检索同一套分页）',
               emptyFileTitle: '按文件名检索',
               noFiles: '没有匹配的文件',
+              recentTab: '最近',
+              recentPlaceholder: '过滤最近打开过的文件',
+              recentHint: '按打开顺序排列，最新的在最前；双击打开代码，Ctrl+E 随时回到这里',
+              emptyRecentTitle: '还没有最近打开的文件',
+              noRecent: '没有匹配的最近文件',
+              recentBusy: '正在读取最近记录…',
+              commandRecent: '最近打开的文件',
               gitTab: 'Git',
               searchPlaceholder: '输入类名，如 OrderService / Shop-CommerceOrder',
               searchHint: '支持类名、包名/路径片段与驼峰缩写，用 - 或 / 组合（Ctrl+Shift+N 打开）',
@@ -2711,6 +2919,13 @@ window.__ModuleLoader__.load({
               fileHint: 'File name first, path second, across the whole project; double-click to open (same paging as class search)',
               emptyFileTitle: 'Go to file',
               noFiles: 'No matching files',
+              recentTab: 'Recent',
+              recentPlaceholder: 'Filter recently opened files',
+              recentHint: 'Ordered by when they were opened, newest first; double-click to open. Ctrl+E comes back here.',
+              emptyRecentTitle: 'Nothing opened yet',
+              noRecent: 'No matching recent files',
+              recentBusy: 'Reading the recent list…',
+              commandRecent: 'Recent files',
               gitTab: 'Git',
               searchPlaceholder: 'Type a class name, e.g. OrderService / Shop-CommerceOrder',
               searchHint: 'Name, package/path fragment or camel-case initials; combine with - or / (Ctrl+Shift+N opens)',
@@ -2908,6 +3123,39 @@ window.__ModuleLoader__.load({
             return undefined
           }
         }, 'dsh-idea-plugin: Ctrl+Shift+N')
+
+        // Ctrl+E is IDEA's "recent files": same open-then-focus hand-off, only the
+        // view differs. Same failure contract: a rejected binding stays quiet.
+        ctx.effect(() => {
+          try {
+            const registration = ctx.shortcuts.register({
+              id: 'dsh-idea-plugin.recent',
+              label: () => translate('commandRecent'),
+              aliases: ['recent files', 'recently opened', 'idea recent'],
+              defaults: {
+                'desktop:windows': { code: 'KeyE', modifiers: ['primary'] },
+                'desktop:macos': { code: 'KeyE', modifiers: ['primary'] },
+                'desktop:linux': { code: 'KeyE', modifiers: ['primary'] },
+                'web:windows': { code: 'KeyE', modifiers: ['primary'] },
+                'web:macos': { code: 'KeyE', modifiers: ['primary'] },
+              },
+              regions: ['page', 'editable'],
+              modals: [],
+              resolve: () => ({
+                status: 'handled',
+                run: () => {
+                  ctx.sidebarRight.openTab(KIND)
+                  requestRecentView()
+                },
+              }),
+            })
+            return registration
+          } catch (cause) {
+            report('shortcut', cause)
+            ctx.logger?.warn?.(`[${NS}] Ctrl+E is unavailable: ${String(cause?.message ?? cause)}`)
+            return undefined
+          }
+        }, 'dsh-idea-plugin: Ctrl+E')
 
       },
     }

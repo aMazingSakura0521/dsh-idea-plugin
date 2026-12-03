@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Recent files** view (`Ctrl+E`): the files opened from the panel, newest first,
+  filtered by a box with the same preview and keyboard flow as the other lists.
+  The list is stored on the host beside the index cache (`recent.json`), keyed by
+  workspace root, capped at 60 entries per workspace, written atomically, and
+  therefore survives page reloads and cleared browser storage. Only workspace-
+  relative paths are accepted; a file is recorded whenever it is opened from class
+  search, file search, or the Git view.
+
 ## [1.0.0] — 2026-12-02
 
 First public release. The package ships as `dsh-idea-plugin` (renamed from

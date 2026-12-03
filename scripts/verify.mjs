@@ -16,6 +16,7 @@ import { createApi } from '../lib/api.js'
 import { candidatesFor, clearExecutableCache, describeSearch, resolveExecutable, setExecutableOverride } from '../lib/executables.js'
 import { createIndexer, scoreMatch } from '../lib/indexer.js'
 import { environment } from '../lib/preflight.js'
+import { forgetRecent, listRecent, touchRecent } from '../lib/recent.js'
 
 /** Fake Node request: a method, a URL, and a JSON body as Buffers. */
 function fakeRequest(method, url, body) {
@@ -351,6 +352,43 @@ check('file refuses an escape', (await call(api, { url: '/dsh-idea-plugin/api/in
 check('file on a missing file is 404', (await call(api, { url: '/dsh-idea-plugin/api/index/file', body: { root, file: 'src/Nope.java' } })).status === 404)
 check('file refuses a binary extension', (await call(api, { url: '/dsh-idea-plugin/api/index/file', body: { root, file: 'target/classes/app.jar' } })).status === 415)
 check('preview refuses a binary extension too', (await call(api, { url: '/dsh-idea-plugin/api/index/preview', body: { root, file: 'logo.png' } })).status === 415)
+
+// ---- P3: recent files (Ctrl+E) -----------------------------------------------
+const recentDir = mkdtempSync(join(tmpdir(), 'dsh-idea-recent-'))
+const recentRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-recent-root-'))
+const otherRecentRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-recent-other-'))
+const firstTouch = await touchRecent(recentRoot, { file: 'src/a/One.java', line: 7, name: 'One', fqcn: 'demo.One', kind: 'class' }, { directory: recentDir })
+check('a touch stores the opened file', firstTouch !== null && firstTouch.line === 7 && firstTouch.name === 'One', JSON.stringify(firstTouch))
+await touchRecent(recentRoot, { file: 'src/b/Two.java', line: 1, name: 'Two' }, { directory: recentDir })
+// Same file with a different case (a rename that only changed case) must bump,
+// not duplicate: Windows paths compare case-insensitively.
+await touchRecent(recentRoot, { file: 'src/a/one.java', line: 9, name: 'One' }, { directory: recentDir })
+const recentList = await listRecent(recentRoot, { directory: recentDir })
+check('the newest open is first', recentList.entries[0]?.file === 'src/a/one.java', JSON.stringify(recentList.entries))
+check('a twin is bumped, not duplicated', recentList.entries.length === 2, JSON.stringify(recentList.entries))
+check('the bumped entry keeps the newer line', recentList.entries[0]?.line === 9, JSON.stringify(recentList.entries[0]))
+check('the limit is honoured', (await listRecent(recentRoot, { limit: 1, directory: recentDir })).entries.length === 1)
+check('the list survives a re-read', (await listRecent(recentRoot, { directory: recentDir })).entries.length === 2)
+check('another workspace has its own list', (await listRecent(otherRecentRoot, { directory: recentDir })).entries.length === 0)
+check('an absolute path is refused', await touchRecent(recentRoot, { file: join(recentRoot, 'x.java') }, { directory: recentDir }) === null)
+check('a drive-letter path is refused', await touchRecent(recentRoot, { file: 'C:/x.java' }, { directory: recentDir }) === null)
+check('an escaping path is refused', await touchRecent(recentRoot, { file: '../x.java' }, { directory: recentDir }) === null)
+check('a missing file name is refused', await touchRecent(recentRoot, { line: 3 }, { directory: recentDir }) === null)
+for (let at = 0; at < 70; at += 1) {
+  await touchRecent(recentRoot, { file: `src/gen/File${at}.java`, line: 1 }, { directory: recentDir })
+}
+check('the list is capped', (await listRecent(recentRoot, { limit: 1000, directory: recentDir })).entries.length === 60)
+check('the cap keeps the newest', (await listRecent(recentRoot, { directory: recentDir })).entries[0]?.file === 'src/gen/File69.java')
+check('forget empties one workspace only', (await forgetRecent(recentRoot, { directory: recentDir })) === true
+  && (await listRecent(recentRoot, { directory: recentDir })).entries.length === 0
+  && (await touchRecent(otherRecentRoot, { file: 'x.java' }, { directory: recentDir })) !== null)
+const recentApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', indexer)
+const touched = await call(recentApi, { url: '/dsh-idea-plugin/api/recent/touch', body: { root, entry: { file: 'src/main/java/demo/Hello.java', line: 2, name: 'Hello' } } })
+check('POST /recent/touch saves through the API', touched.status === 200 && touched.json.saved?.file === 'src/main/java/demo/Hello.java', JSON.stringify(touched.json))
+const listed = await call(recentApi, { url: '/dsh-idea-plugin/api/recent/list', body: { root } })
+check('POST /recent/list returns the saved entry', listed.status === 200 && listed.json.entries[0]?.name === 'Hello', JSON.stringify(listed.json))
+check('POST /recent/touch refuses a bad path', (await call(recentApi, { url: '/dsh-idea-plugin/api/recent/touch', body: { root, entry: { file: '/etc/passwd' } } })).status === 400)
+
 
 // ---- P2: IDEA-style matching, including path-qualified patterns ------------
 console.log('matching:')

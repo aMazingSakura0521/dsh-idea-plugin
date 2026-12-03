@@ -262,6 +262,7 @@ entry as above.
 
 Open the panel with **`Ctrl+Shift+N`**, the **expand button in the conversation
 title bar**, or the panel's **`+` -> "Search Java classes by name"** card.
+**`Ctrl+E`** opens it straight on the recent-files list.
 
 > `Ctrl+Shift+N` rather than IDEA's `Ctrl+N`: `Ctrl+N` is DSH's *new session*. In a
 > browser tab, `Ctrl+Shift+N` is a private window, so use the title-bar button or
@@ -289,6 +290,17 @@ types do, the panel says how many and offers to widen the filter.
 
 The **Files** view searches every file in the project by name or path, with the
 same preview, tab opening, and paging.
+
+### Recent files
+
+The **Recent** view (or **`Ctrl+E`**) lists the files opened from this panel,
+newest first, up to 60 per workspace. The list lives on the host (beside the
+index cache), so a page reload or a cleared browser storage does not lose it.
+Type to filter, `Up`/`Down` + `Enter` to open; the preview pane behaves as in
+the other lists. Only files opened through the panel are recorded.
+
+> In a browser tab `Ctrl+E` may already be taken by the page and the binding is
+> rejected; the **Recent** tab always works.
 
 ### Source tabs
 

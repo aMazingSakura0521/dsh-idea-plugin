@@ -290,7 +290,7 @@ check(
 )
 
 // A recording context: every registration is captured, effects run immediately.
-const record = { locale: null, tabs: [], bodies: [], titles: [], shortcuts: null, effects: [], opened: [], requests: [], previewReplies: [] }
+const record = { locale: null, tabs: [], bodies: [], titles: [], shortcuts: null, shortcutList: [], effects: [], opened: [], requests: [], previewReplies: [] }
 const locale = {
   register(ns, dictionaries) { record.locale = { ns, dictionaries }; return () => {} },
   bind() { return (key) => `t:${key}` },
@@ -306,7 +306,13 @@ const ctx = {
     openTab(kind, options) { record.opened.push({ kind, ...(options ?? {}) }) },
   },
   shortcuts: {
-    register(command) { record.shortcuts = command; return () => {} },
+    register(command) {
+      // Keep every command (Ctrl+Shift+N and Ctrl+E) and mirror the first one
+      // into `record.shortcuts` so the older assertions keep their subject.
+      record.shortcutList.push(command)
+      record.shortcuts = record.shortcutList[0]
+      return () => {}
+    },
   },
   slots: {
     inject(name, register) { return register() },
@@ -347,7 +353,21 @@ check(
   })(),
   JSON.stringify(record.opened),
 )
-check('every registration is disposable', record.effects.length === 7, JSON.stringify(record.effects))
+check('every registration is disposable', record.effects.length === 8, JSON.stringify(record.effects))
+
+const recentCommand = record.shortcutList.find((command) => command.id === 'dsh-idea-plugin.recent')
+check('Ctrl+E is registered as its own command', recentCommand !== undefined && recentCommand.id === 'dsh-idea-plugin.recent', JSON.stringify(record.shortcutList.map((command) => command.id)))
+check(
+  'Ctrl+E opens the panel and asks for the recent view',
+  recentCommand !== undefined && recentCommand.defaults['desktop:windows']?.code === 'KeyE'
+    && recentCommand.regions.includes('page') && (() => {
+      const resolved = recentCommand.resolve({ target: null, source: 'document', modal: null })
+      if (resolved.status !== 'handled') return false
+      resolved.run()
+      return record.opened.some((entry) => entry.kind === 'idea-search')
+    })(),
+  JSON.stringify({ opened: record.opened, defaults: recentCommand && recentCommand.defaults }),
+)
 
 // ---------------------------------------------------------------------------
 // Renders: once with no data (first frame) and once after the replies land.
@@ -567,6 +587,9 @@ try {
   openError = String(cause && cause.message ? cause.message : cause)
 }
 check('a search result opens the file tab with its file', openError === '', openError)
+check('opening a file records it in the recent list',
+  record.requests.some((call) => call.path === '/recent/touch' && call.body?.entry?.file === 'src/Hello.java'),
+  JSON.stringify(record.requests.filter((call) => call.path === '/recent/touch').map((call) => call.body)))
 check('one click previews the source on the right', previewOk,
   `preview calls=${String(record.previewReplies.length)} lines=${String(record.previewReplies.at(-1)?.lines?.length)} text=${previewText.slice(-160)}`)
 check('the query carries a page and a page size', pageOk, 'search request was not paginated')
@@ -601,6 +624,37 @@ try {
   filesError = String(cause && cause.message ? cause.message : cause)
 }
 check('the Files view searches by path with paging', filesError === '', filesError || filesText.slice(-160))
+
+// Recent files (Ctrl+E): the segment asks the host for its list, and the rows
+// render with the same shape as the other views.
+let recentError = ''
+let recentText = ''
+let recentCall = null
+try {
+  replies['/recent/list'] = {
+    root: 'D:/repo',
+    entries: [
+      { file: 'src/Recent.java', line: 3, name: 'Recent', fqcn: 'demo.Recent', kind: 'class' },
+      { file: 'docs/Guide.md', line: 1, name: 'Guide', fqcn: '', kind: '' },
+    ],
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:recentTab')
+  if (segment === undefined) recentError = 'no Recent segment'
+  else {
+    segment.props.onClick()
+    const withData = await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    recentText = text(await panel.settle())
+    recentCall = record.requests.filter((call) => call.path === '/recent/list').pop()
+    if (recentCall === undefined) recentError = '/recent/list was not requested'
+    else if (recentCall.body === null || recentCall.body.limit !== 60) recentError = `bad limit ${JSON.stringify(recentCall.body)}`
+    else if (!recentText.includes('Recent.java') || !recentText.includes('src/:3')) recentError = 'recent rows not rendered'
+  }
+} catch (cause) {
+  recentError = String(cause && cause.message ? cause.message : cause)
+}
+check('the Recent view asks the host for its list and renders it', recentError === '', `${recentError} | text=${recentText.slice(-300)} | body=${JSON.stringify(recentCall && recentCall.body)}`)
 
 // Environment check: a healthy install says nothing, a broken one says what and
 // how to fix it — the difference between "empty panel" and "install git".

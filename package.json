@@ -50,7 +50,7 @@
   },
   "scripts": {
     "test": "node scripts/verify.mjs && node scripts/verify-client.mjs && node scripts/verify-shortcut.mjs",
-    "lint": "node --check client.js && node --check lib/index.js && node --check lib/api.js && node --check lib/executables.js && node --check lib/git.js && node --check lib/indexer.js && node --check lib/preflight.js",
+    "lint": "node --check client.js && node --check lib/index.js && node --check lib/api.js && node --check lib/executables.js && node --check lib/git.js && node --check lib/indexer.js && node --check lib/preflight.js && node --check lib/recent.js",
     "check:docs": "node scripts/check-mermaid.mjs README.md && node scripts/check-mermaid.mjs README.zh.md"
   },
   "dsh": {
