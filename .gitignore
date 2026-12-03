@@ -7,6 +7,10 @@ node_modules/
 *.tmp
 dsh-idea-plugin-client.*
 
+# Credentials — never commit an npm token
+npm-token.txt
+.npmrc
+
 # Editor and OS noise
 .vscode/
 .idea/
