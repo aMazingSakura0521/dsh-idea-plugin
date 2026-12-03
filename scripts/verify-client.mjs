@@ -255,13 +255,22 @@ function check(name, condition, detail) {
 /** Every mounted instance, so a test can unmount what earlier tests left open. */
 const mounted = []
 
-/** Run every pending effect cleanup, newest first (what closing a tab does). */
+/**
+ * Run every pending effect cleanup, newest first (what closing a tab does), and
+ * forget where the last panel had been. The panel deliberately remembers its
+ * view and query across a remount, so a test that wants a *fresh page* has to
+ * say so — otherwise one check's state leaks into the next.
+ */
 function disposeAll() {
   while (mounted.length > 0) mounted.pop().dispose()
+  if (typeof bundle.resetPanelState === 'function') bundle.resetPanelState()
 }
 
 /** Mount a component, let its effects settle, then re-render while state changes. */
-async function mount(Component, props, passes = 10) {
+async function mount(Component, props, passes = 10, options = {}) {
+  // Every mount starts from a blank page unless the check is explicitly about
+  // surviving a remount: the panel remembers its view and query on purpose.
+  if (options.keepState !== true && typeof bundle.resetPanelState === 'function') bundle.resetPanelState()
   const instance = { hooks: [], fx: [], cleanups: [], cursor: 0, dirty: false }
   instance.dispose = () => {
     for (let index = instance.cleanups.length - 1; index >= 0; index -= 1) {
@@ -794,6 +803,34 @@ try {
 }
 check('a panel that mounts after the gesture still lands on the merged view', catchUpError === '', `${catchUpError} | text=${catchUpText.slice(-200)}`)
 
+// Coming back to the panel: switching tabs unmounts it, and the panel is
+// supposed to restore the search the user left, not start over.
+let memoryError = ''
+try {
+  record.opened.length = 0
+  const first = await mount(panelBody.Component, panelProps)
+  let node = await first.settle()
+  const box = nodes(node).find((candidate) => candidate.type === 'input')
+  if (box === undefined) memoryError = 'no search box on the first mount'
+  else {
+    box.props.onChange({ target: { value: 'Hello' } })
+    await first.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    node = await first.settle()
+    first.dispose()
+    const again = await mount(panelBody.Component, panelProps, 10, { keepState: true })
+    node = await again.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    node = await again.settle()
+    const restored = nodes(node).find((candidate) => candidate.type === 'input')
+    if (restored === undefined || restored.props.value !== 'Hello') memoryError = `restored value ${restored && restored.props.value}`
+    else if (!text(node).includes('HelloService')) memoryError = 'the results did not come back with the query'
+  }
+} catch (cause) {
+  memoryError = String(cause && cause.message ? cause.message : cause)
+}
+check('a remounted panel restores the query and its results', memoryError === '', memoryError)
+
 // The hierarchy tab: supertypes on top, subtypes indented below, unresolved
 // names called out, and a click drills into a new hierarchy tab.
 let hierarchyError = ''
@@ -822,6 +859,63 @@ try {
 }
 check('the hierarchy tab lists supertypes, subtypes and unresolved names', hierarchyError === '', `${hierarchyError} | text=${hierarchyText.slice(-240)}`)
 check('clicking a subtype drills into another hierarchy tab', drilled)
+
+// The picker: right-clicking a class asks which implementation to open instead
+// of jumping straight to a tab. Filtering narrows it; Enter opens the choice.
+let pickerError = ''
+let pickerText = ''
+let pickedFqcn = ''
+try {
+  record.opened.length = 0
+  const panel = await mount(panelBody.Component, panelProps)
+  let node = await panel.settle()
+  const box = nodes(node).find((candidate) => candidate.type === 'input')
+  if (box === undefined) pickerError = 'no search box'
+  else {
+    box.props.onChange({ target: { value: 'Hello' } })
+    await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    node = await panel.settle()
+    const target = nodes(node).find((candidate) => candidate.type === 'button'
+      && typeof candidate.props.onContextMenu === 'function'
+      && text(candidate).includes('Hello'))
+    if (target === undefined) pickerError = 'no result row with a context menu'
+    else {
+      target.props.onContextMenu({ preventDefault() {}, clientX: 20, clientY: 20 })
+      node = await panel.settle()
+      const action = nodes(node).find((candidate) => candidate.type === 'button' && text(candidate).includes('t:hierarchyAction'))
+      if (action === undefined) pickerError = 'the context menu has no show-implementations item'
+      else {
+        action.props.onClick()
+        node = await panel.settle()
+        pickerText = text(node)
+        const opened = nodes(node).some((candidate) => candidate.props && candidate.props['data-idea-picker'] === '1')
+        if (pickerError === '' && !opened) pickerError = 'no picker was shown'
+        else if (record.opened.length > 0) pickerError = 'the menu opened a tab without asking'
+        const filter = nodes(node).find((candidate) => candidate.type === 'input' && candidate.props['aria-label'] === 't:pickerPlaceholder')
+        if (pickerError === '' && filter === undefined) pickerError = 'the picker has no filter box'
+        else if (pickerError === '') {
+          filter.props.onChange({ target: { value: 'kid' } })
+          node = await panel.settle()
+          const row = nodes(node).find((candidate) => candidate.type === 'button' && String(candidate.props.title || '').includes('demo.HelloKid'))
+          if (row === undefined) pickerError = 'filtering did not narrow to HelloKid'
+          else {
+            row.props.onClick()
+            node = await panel.settle()
+            const openedTab = record.opened.find((entry) => entry.kind === 'idea-hierarchy')
+            pickedFqcn = openedTab && openedTab.params ? openedTab.params.fqcn : ''
+            if (pickedFqcn !== 'demo.HelloKid') pickerError = `opened ${pickedFqcn || 'nothing'} instead`
+            else if (nodes(node).some((candidate) => candidate.props && candidate.props['data-idea-picker'] === '1')) pickerError = 'the picker stayed open'
+          }
+        }
+      }
+    }
+  }
+} catch (cause) {
+  pickerError = String(cause && cause.message ? cause.message : cause)
+}
+check('the show-implementations menu asks before opening a tab', pickerError === '', `${pickerError} | text=${pickerText.slice(-200)}`)
+check('the picker opens the chosen type', pickedFqcn === 'demo.HelloKid', pickedFqcn)
 
 // Environment check: a healthy install says nothing, a broken one says what and
 // how to fix it — the difference between "empty panel" and "install git".

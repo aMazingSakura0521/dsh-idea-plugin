@@ -57,6 +57,26 @@ window.__ModuleLoader__.load({
     const seedStore = { project: null }
 
     /**
+     * What the panel showed when its tab was last active. The pane remounts a tab
+     * body when you switch back to it (opening a file is enough), which would
+     * otherwise drop the query and land you on an empty search view. Only the
+     * inputs live here: results are fetched again from the same query on mount, so
+     * no host data is persisted in the browser.
+     */
+    const panelMemory = {
+      view: 'search',
+      query: '',
+      kindFilter: '',
+      page: 0,
+      pageSize: DEFAULT_PAGE_SIZE,
+      fileQuery: '',
+      filePage: 0,
+      filePageSize: DEFAULT_PAGE_SIZE,
+      recentQuery: '',
+      everywhereQuery: '',
+    }
+
+    /**
      * What every file tab we opened should draw, by token. The body and the title
      * seat both read it, so a file opens even if the tab record's navigation
      * params are not reachable from the component.
@@ -488,6 +508,34 @@ window.__ModuleLoader__.load({
       const name = String(entry.name || '')
       if (fqcn.length > name.length) return fqcn.slice(0, fqcn.length - name.length - 1)
       return entry.package || ''
+    }
+
+    /**
+     * IDEA-style secondary filter: the needle's characters must appear in order
+     * (case-insensitively), wherever they sit in the text. Word starts and runs of
+     * adjacent characters score higher, so "bdb" finds `BaseDeWuBusiness` before a
+     * random match deep inside a package name.
+     * @param {string} text
+     * @param {string} needle
+     * @returns {number | null} score, or null when the text does not match.
+     */
+    function fuzzyScore(text, needle) {
+      const value = String(text ?? '').toLowerCase()
+      const wanted = String(needle ?? '').trim().toLowerCase()
+      if (wanted === '') return 0
+      let at = 0
+      let previous = -2
+      let score = 0
+      for (const character of wanted) {
+        const found = value.indexOf(character, at)
+        if (found === -1) return null
+        if (found === previous + 1) score += 6
+        if (found === 0 || /[^a-z0-9]/.test(value.charAt(found - 1))) score += 4
+        score += Math.max(0, 4 - (found - at))
+        at = found + 1
+        previous = found
+      }
+      return score
     }
 
     /** One diff line → what it is, so each row can be coloured by its role. */
@@ -1100,6 +1148,86 @@ window.__ModuleLoader__.load({
         borderRadius: '5px',
         cursor: 'pointer',
       },
+      pickerWrap: {
+        position: 'fixed',
+        inset: '0',
+        zIndex: '65',
+        display: 'flex',
+        alignItems: 'flex-start',
+        justifyContent: 'center',
+        paddingTop: '11vh',
+        background: 'rgba(0, 0, 0, 0.38)',
+      },
+      picker: {
+        display: 'flex',
+        flexDirection: 'column',
+        width: 'min(430px, 92vw)',
+        maxHeight: '62vh',
+        borderRadius: '10px',
+        border: `1px solid ${BORDER}`,
+        overflow: 'hidden',
+        background: 'var(--dsw-alias-bg-layer-1, #161b22)',
+        boxShadow: '0 18px 44px rgba(0, 0, 0, 0.45)',
+      },
+      pickerHead: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '8px',
+        padding: '8px 10px 6px',
+      },
+      pickerTitle: { fontSize: '11.5px', fontWeight: '600', color: LABEL_2, letterSpacing: '0.2px' },
+      pickerInput: {
+        margin: '0 10px 6px',
+        height: '26px',
+        padding: '0 8px',
+        borderRadius: '6px',
+        border: `1px solid ${BORDER}`,
+        background: LAYER_2,
+        color: LABEL,
+        fontSize: '12px',
+        fontFamily: MONO,
+        outline: 'none',
+      },
+      pickerList: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '1px',
+        padding: '4px 6px 8px',
+        overflowY: 'auto',
+      },
+      pickerRow: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        width: '100%',
+        padding: '5px 8px',
+        border: 'none',
+        borderRadius: '5px',
+        background: 'transparent',
+        color: LABEL,
+        fontSize: '12px',
+        textAlign: 'left',
+        cursor: 'pointer',
+      },
+      pickerRowActive: { background: ACTIVE },
+      pickerMeta: {
+        flex: '0 0 auto',
+        maxWidth: '46%',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+        color: LABEL_3,
+        fontFamily: MONO,
+        fontSize: '10.5px',
+      },
+      pickerEmpty: { padding: '16px 10px', textAlign: 'center', color: LABEL_3, fontSize: '11.5px' },
+      pickerHint: {
+        padding: '5px 10px 7px',
+        borderTop: `1px solid ${BORDER}`,
+        color: LABEL_3,
+        fontSize: '10.5px',
+      },
       toast: {
         position: 'fixed',
         bottom: '18px',
@@ -1211,7 +1339,7 @@ window.__ModuleLoader__.load({
     function IdeaPanel(props) {
       const t = props && typeof props.t === 'function' ? props.t : (key) => key
       const sessionId = props && props.sessionId
-      const [view, setView] = React.useState('search')
+      const [view, setView] = React.useState(() => panelMemory.view)
       const [root, setRoot] = React.useState('')
       const [connected, setConnected] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
@@ -1230,16 +1358,16 @@ window.__ModuleLoader__.load({
       }
 
       // Class search state.
-      const [query, setQuery] = React.useState('')
+      const [query, setQuery] = React.useState(() => panelMemory.query)
       const [searching, setSearching] = React.useState(false)
       const [index, setIndex] = React.useState(null)
       const [results, setResults] = React.useState([])
       const [active, setActive] = React.useState(0)
       /** '', 'class', 'interface', 'enum' or 'annotation'. */
-      const [kindFilter, setKindFilter] = React.useState('')
+      const [kindFilter, setKindFilter] = React.useState(() => panelMemory.kindFilter)
       /** Zero-based page and page size for the result list. */
-      const [page, setPage] = React.useState(0)
-      const [pageSize, setPageSize] = React.useState(DEFAULT_PAGE_SIZE)
+      const [page, setPage] = React.useState(() => panelMemory.page)
+      const [pageSize, setPageSize] = React.useState(() => panelMemory.pageSize)
       /** Matching declarations across all pages, not just this one. */
       const [total, setTotal] = React.useState(0)
       /** Matches that the current kind filter hides, used for the "widen" hint. */
@@ -1249,9 +1377,9 @@ window.__ModuleLoader__.load({
       const [previewBusy, setPreviewBusy] = React.useState(false)
 
       // "Go to File" state: the same paging shape as the class search.
-      const [fileQuery, setFileQuery] = React.useState('')
-      const [filePage, setFilePage] = React.useState(0)
-      const [filePageSize, setFilePageSize] = React.useState(DEFAULT_PAGE_SIZE)
+      const [fileQuery, setFileQuery] = React.useState(() => panelMemory.fileQuery)
+      const [filePage, setFilePage] = React.useState(() => panelMemory.filePage)
+      const [filePageSize, setFilePageSize] = React.useState(() => panelMemory.filePageSize)
       const [fileTotal, setFileTotal] = React.useState(0)
       const [fileResults, setFileResults] = React.useState([])
       const [fileActive, setFileActive] = React.useState(0)
@@ -1261,7 +1389,7 @@ window.__ModuleLoader__.load({
 
       // "Recent files" state. The host owns the order; this view only filters it.
       const [recent, setRecent] = React.useState([])
-      const [recentQuery, setRecentQuery] = React.useState('')
+      const [recentQuery, setRecentQuery] = React.useState(() => panelMemory.recentQuery)
       const [recentActive, setRecentActive] = React.useState(0)
       const [recentPreview, setRecentPreview] = React.useState(null)
       const [recentPreviewBusy, setRecentPreviewBusy] = React.useState(false)
@@ -1269,7 +1397,7 @@ window.__ModuleLoader__.load({
 
       // "Search everywhere" state: one merged list of classes, files and recents.
       const [everywhere, setEverywhere] = React.useState(null)
-      const [everywhereQuery, setEverywhereQuery] = React.useState('')
+      const [everywhereQuery, setEverywhereQuery] = React.useState(() => panelMemory.everywhereQuery)
       const [everywhereActive, setEverywhereActive] = React.useState(0)
       const [everywhereBusy, setEverywhereBusy] = React.useState(false)
       const [everywherePreview, setEverywherePreview] = React.useState(null)
@@ -1287,8 +1415,40 @@ window.__ModuleLoader__.load({
       const [diff, setDiff] = React.useState('')
       const [diffBusy, setDiffBusy] = React.useState(false)
 
+      /**
+       * "Show implementations" picker: right-clicking a type asks which of its
+       * implementations to jump to instead of opening a hierarchy tab straight
+       * away. `null` means closed; otherwise the subject plus its candidates.
+       * @type {null | { subject: object, items: object[], query: string, active: number }}
+       */
+      const [picker, setPicker] = React.useState(null)
+      const pickerRef = React.useRef(null)
+      const pickerOpen = picker !== null
+
       const ask = React.useMemo(() => ({ root, sessionId }), [root, sessionId])
       const inputRef = React.useRef(null)
+
+      // Mirror the inputs the user typed into panel memory, so coming back to
+      // this tab restores the search instead of starting over.
+      React.useEffect(() => {
+        panelMemory.view = view
+        panelMemory.query = query
+        panelMemory.kindFilter = kindFilter
+        panelMemory.page = page
+        panelMemory.pageSize = pageSize
+        panelMemory.fileQuery = fileQuery
+        panelMemory.filePage = filePage
+        panelMemory.filePageSize = filePageSize
+        panelMemory.recentQuery = recentQuery
+        panelMemory.everywhereQuery = everywhereQuery
+      }, [view, query, kindFilter, page, pageSize, fileQuery, filePage, filePageSize, recentQuery, everywhereQuery])
+
+      // Focus the picker's filter once it opens (not on every keystroke).
+      React.useEffect(() => {
+        if (!pickerOpen) return undefined
+        const timer = setTimeout(() => { pickerRef.current?.focus?.() }, 0)
+        return () => { clearTimeout(timer) }
+      }, [pickerOpen])
 
       // A Ctrl+Shift+N request opens the search view and focuses the box once painted.
       /**
@@ -1672,6 +1832,24 @@ window.__ModuleLoader__.load({
         return flat
       }, [everywhereGroups])
 
+      /**
+       * The picker's rows after its own filter. An empty needle keeps the host's
+       * order (subject first, then breadth-first subtypes); otherwise the best
+       * fuzzy match wins, and the subject is only kept when it matches too.
+       */
+      const pickerShown = React.useMemo(() => {
+        if (picker === null) return []
+        const needle = String(picker.query ?? '').trim()
+        if (needle === '') return picker.items
+        const scored = []
+        for (const item of picker.items) {
+          const score = fuzzyScore(`${item.name ?? ''} ${item.fqcn ?? ''} ${item.file ?? ''}`, needle)
+          if (score !== null) scored.push({ item, score })
+        }
+        scored.sort((left, right) => right.score - left.score)
+        return scored.map((entry) => entry.item)
+      }, [picker])
+
       // The highlight previews itself, exactly like the single views.
       React.useEffect(() => {
         if (view !== 'everywhere') return undefined
@@ -1841,9 +2019,68 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** Open the type hierarchy of the highlighted declaration, in its own tab. */
-      function showHierarchy(entry) {
-        if (openHierarchyTab(entry, { root, sessionId }) !== true) setError(t('hierarchyUnavailable'))
+      /** Open the type hierarchy of one declaration in its own tab. */
+      function openHierarchy(type) {
+        if (openHierarchyTab(type, { root, sessionId }) !== true) setError(t('hierarchyUnavailable'))
+      }
+
+      /**
+       * Right-click → "Show implementations": ask the host for the type's
+       * subtypes and let the user narrow them in a small filter box first. When
+       * there is nothing to choose from — or the index is still building — the
+       * hierarchy tab is the better answer, so that path opens directly.
+       */
+      async function showHierarchy(entry) {
+        const subject = { name: String(entry?.name || ''), fqcn: String(entry?.fqcn || '') }
+        if (subject.name === '' && subject.fqcn === '') {
+          openHierarchy(entry)
+          return
+        }
+        let data = null
+        try {
+          data = await post('/index/hierarchy', { root, sessionId, fqcn: subject.fqcn, name: subject.name })
+        } catch (cause) {
+          setError(String(cause && cause.message ? cause.message : cause))
+          return
+        }
+        const subtypes = Array.isArray(data?.subtypes) ? data.subtypes : []
+        if (data === null || data.state !== 'ready' || subtypes.length === 0) {
+          openHierarchy(entry)
+          return
+        }
+        // The subject stays the first row: picking it is the old "show hierarchy"
+        // behaviour, so the direct jump is one keystroke away, not a lost feature.
+        setPicker({ subject, items: [entry, ...subtypes], query: '', active: 0 })
+      }
+
+      /** Close the picker without opening anything. */
+      function closePicker() {
+        setPicker(null)
+      }
+
+      /** Open the hierarchy tab of the type the user picked. */
+      function openPickerItem(item) {
+        if (item === null || item === undefined) return
+        setPicker(null)
+        openHierarchy({ name: item.name, fqcn: item.fqcn, file: item.file, line: item.line, kind: item.kind })
+      }
+
+      /** ↑/↓ move the highlight, Enter opens, Esc closes. */
+      function onPickerKey(event) {
+        const rows = pickerShown
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          closePicker()
+        } else if (event.key === 'ArrowDown' && rows.length > 0) {
+          event.preventDefault()
+          setPicker((current) => current === null ? current : { ...current, active: Math.min(current.active + 1, rows.length - 1) })
+        } else if (event.key === 'ArrowUp' && rows.length > 0) {
+          event.preventDefault()
+          setPicker((current) => current === null ? current : { ...current, active: Math.max(current.active - 1, 0) })
+        } else if (event.key === 'Enter') {
+          event.preventDefault()
+          openPickerItem(rows[picker?.active ?? 0])
+        }
       }
 
       function onFileKey(event) {        if (event.key === 'ArrowDown' && fileResults.length > 0) {
@@ -2728,6 +2965,66 @@ window.__ModuleLoader__.load({
         }
       })()
 
+      // The "show implementations" picker: a small filter card over the panel, so
+      // the user narrows the candidates before any tab opens (IDEA does the same
+      // for Go To Implementation). Nothing renders until a row is chosen.
+      const pickerCard = (() => {
+        if (picker === null) return null
+        const rows = pickerShown
+        return h('div', {
+          style: styles.pickerWrap,
+          'data-idea-picker': '1',
+          onMouseDown: (event) => { if (event.target === event.currentTarget) closePicker() },
+        },
+        h('div', { style: styles.picker, role: 'dialog', 'aria-label': t('hierarchyAction') },
+          h('div', { style: styles.pickerHead },
+            h('span', { style: styles.pickerTitle }, `${t('hierarchyAction')} · ${picker.subject.name || picker.subject.fqcn}`),
+            h('button', {
+              style: styles.iconButton,
+              title: t('close'),
+              'aria-label': t('close'),
+              onClick: closePicker,
+            }, h(Icon, { name: 'close', size: 12 })),
+          ),
+          h('input', {
+            ref: pickerRef,
+            style: styles.pickerInput,
+            value: picker.query,
+            placeholder: t('pickerPlaceholder'),
+            'aria-label': t('pickerPlaceholder'),
+            onChange: (event) => setPicker((current) => current === null ? current : { ...current, query: event.target.value, active: 0 }),
+            onKeyDown: onPickerKey,
+          }),
+          rows.length === 0
+            ? h('div', { style: styles.pickerEmpty }, t('pickerEmpty'))
+            : h('div', { style: styles.pickerList }, rows.map((item, at) => {
+              const colors = TONES[kindTone(item.kind)]
+              const container = containerOf(item)
+              return h('button', {
+                key: `pick:${at}:${item.fqcn || item.name || ''}`,
+                type: 'button',
+                style: at === picker.active ? { ...styles.pickerRow, ...styles.pickerRowActive } : styles.pickerRow,
+                title: `${item.name || ''} · ${item.fqcn || ''}`,
+                onMouseEnter: () => setPicker((current) => current === null ? current : { ...current, active: at }),
+                // One click highlights, a second (or a double click) opens: the
+                // card's whole point is to look before jumping.
+                onClick: () => {
+                  if (picker.active === at) openPickerItem(item)
+                  else setPicker((current) => current === null ? current : { ...current, active: at })
+                },
+                onDoubleClick: () => { openPickerItem(item) },
+              },
+                h('span', { style: { ...styles.badge, color: colors.fg, background: colors.bg, borderColor: colors.border } }, kindLetter(item.kind)),
+                h('span', { style: { ...styles.fileText, flex: '1 1 auto', minWidth: 0 } },
+                  h('span', { style: styles.fileName }, item.name || item.fqcn || ''),
+                  h('span', { style: styles.fileDir }, container === '' ? (item.file || '') : container),
+                ),
+              )
+            })),
+          h('div', { style: styles.pickerHint }, t('pickerHint')),
+        ))
+      })()
+
       return h('div', { style: styles.root },
         headerBar,
         envBanner,
@@ -2735,6 +3032,7 @@ window.__ModuleLoader__.load({
         viewBody,
         footer,
         ContextMenu({ menu, close }),
+        pickerCard,
         toast !== '' ? h('div', { style: styles.toast }, toast) : null,
       )
     }
@@ -3345,6 +3643,23 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots', 'sidebarRightTabs', 'sidebarRight', 'shortcuts', 'locale'],
+      /**
+       * Test seam only: `panelMemory` is module state so the panel can restore
+       * where the user left off, and the offline browser suite needs to simulate a
+       * fresh page between checks. DSH itself never calls this.
+       */
+      resetPanelState() {
+        panelMemory.view = 'search'
+        panelMemory.query = ''
+        panelMemory.kindFilter = ''
+        panelMemory.page = 0
+        panelMemory.pageSize = DEFAULT_PAGE_SIZE
+        panelMemory.fileQuery = ''
+        panelMemory.filePage = 0
+        panelMemory.filePageSize = DEFAULT_PAGE_SIZE
+        panelMemory.recentQuery = ''
+        panelMemory.everywhereQuery = ''
+      },
       apply(ctx) {
         hostContext = ctx
         let translate
@@ -3374,7 +3689,7 @@ window.__ModuleLoader__.load({
               everywhereFiles: '文件',
               everywhereRecent: '最近',
               hierarchyTab: '继承层级',
-              hierarchyAction: '查看继承层级',
+              hierarchyAction: '查看实现类',
               hierarchyUnavailable: '继承层级需要工程上下文，请从类检索或随处搜索的结果里打开',
               hierarchyFailed: '读取继承关系失败',
               hierarchyLoading: '正在读取继承关系…',
@@ -3386,6 +3701,9 @@ window.__ModuleLoader__.load({
               noSubtypes: '工程里没有它的子类型或实现',
               unresolvedSupertypes: '未能在工程里定位：{names}',
               hierarchyTruncated: '子类型太多，只列出了前 500 个',
+              pickerPlaceholder: '按类名模糊过滤，如 bdb',
+              pickerEmpty: '没有匹配的实现类',
+              pickerHint: '↑↓ 选择 · Enter 打开继承层级 · Esc 关闭',
               gitTab: 'Git',
               searchPlaceholder: '输入类名，如 OrderService / Shop-CommerceOrder',
               searchHint: '支持类名、包名/路径片段与驼峰缩写，用 - 或 / 组合（Ctrl+Shift+N 打开）',
@@ -3508,7 +3826,7 @@ window.__ModuleLoader__.load({
               everywhereFiles: 'Files',
               everywhereRecent: 'Recent',
               hierarchyTab: 'Hierarchy',
-              hierarchyAction: 'Show hierarchy',
+              hierarchyAction: 'Show implementations',
               hierarchyUnavailable: 'The hierarchy needs a workspace, so open it from a class result',
               hierarchyFailed: 'Could not read the hierarchy',
               hierarchyLoading: 'Reading the hierarchy…',
@@ -3520,6 +3838,9 @@ window.__ModuleLoader__.load({
               noSubtypes: 'Nothing in the workspace extends or implements it',
               unresolvedSupertypes: 'Not found in the workspace: {names}',
               hierarchyTruncated: 'Too many subtypes; only the first 500 are listed',
+              pickerPlaceholder: 'Filter by type name, e.g. bdb',
+              pickerEmpty: 'No matching implementation',
+              pickerHint: '↑↓ to move · Enter to open the hierarchy · Esc to close',
               gitTab: 'Git',
               searchPlaceholder: 'Type a class name, e.g. OrderService / Shop-CommerceOrder',
               searchHint: 'Name, package/path fragment or camel-case initials; combine with - or / (Ctrl+Shift+N opens)',

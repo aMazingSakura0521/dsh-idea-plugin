@@ -288,6 +288,10 @@ chips filter by declaration type; the footer picks 50 / 100 / 200 / 500 results
 per page and pages through the rest. When the current type has no match but other
 types do, the panel says how many and offers to widen the filter.
 
+The panel keeps your place: opening a file in its own tab and coming back restores
+the view, the query, the type filter and the page, and re-runs the search, so the
+results are there again instead of an empty box.
+
 ### Search Everywhere
 
 **Double tap `Shift`** (or the magnifier at the left of the segmented header)
@@ -297,7 +301,7 @@ useful before typing. `Up`/`Down` walk across the groups, single click previews,
 double click opens. It runs the same two in-memory queries the single views run,
 side by side — no extra scan, no extra parse.
 
-Right-click a class result for **Show hierarchy**.
+Right-click a class result for **Show implementations**.
 
 ### Files
 
@@ -317,13 +321,17 @@ the other lists. Only files opened through the panel are recorded.
 
 ### Inheritance and implementations
 
-Any class result's right-click menu has **Show hierarchy**, which opens a tab with
-the type's **supertypes** (what it `extends`/`implements`) and **every transitive
-subtype and implementation** in the workspace, indented by depth. A single click
-drills into that type's own hierarchy; a double click opens its source. Types
-outside the workspace (library classes) are listed as *not found in the workspace*
-rather than silently dropped, and a sealed interface's `permits` list is not
-counted as an `extends` clause.
+**Show implementations** on a class result opens a small filter box listing that
+type and each implementation in the workspace. Type to narrow it (plain substring
+or an abbreviation like `bdb`), `Up`/`Down` + `Enter` or a click opens the chosen
+type's hierarchy tab: its **supertypes** (what it `extends`/`implements`) and
+**every transitive subtype and implementation**, indented by depth. A type with no
+implementations — or an index that is still building — opens the hierarchy
+directly, exactly as before. Inside the tab a single click drills into that type's
+own hierarchy and a double click opens its source. Types outside the workspace
+(library classes) are listed as *not found in the workspace* rather than silently
+dropped, and a sealed interface's `permits` list is not counted as an `extends`
+clause.
 
 The hierarchy comes from the declared `extends`/`implements` clauses the index
 already parses, so it needs no language server and costs nothing at query time.

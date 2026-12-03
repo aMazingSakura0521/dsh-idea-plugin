@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-03
+
 ### Added
 
 - **Search Everywhere** (double tap `Shift`): one view merging declarations, files,
@@ -30,6 +32,18 @@ All notable changes to this project are documented here. The format follows
   search, file search, or the Git view.
 - The index cache format moved to version 2 (supertypes); an old cache is rebuilt
   once, automatically.
+- **Show implementations picker**: right-clicking a class now opens a small filter
+  box listing its implementations (fuzzy-match by name, package or path) and only
+  the chosen type opens a hierarchy tab. With no implementations, or while the
+  index is still building, the menu keeps its old direct behaviour.
+- **The panel remembers where you left off**: switching to a source tab and back
+  restores the view, query, kind filter and page, and re-runs the search, instead
+  of showing an empty panel.
+
+### Changed
+
+- The npm tarball no longer ships `docs/`: the design record and the agent
+  references stay in the repository (`npm files`), which shrinks the package.
 
 ## [1.0.0] — 2026-12-02
 
