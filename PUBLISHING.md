@@ -44,7 +44,7 @@ npm test                 # 三套离线测试：宿主半、浏览器半、快�
 npm pack --dry-run       # 只看会打包哪些文件，不生成 tgz
 ```
 
-`--dry-run` 应该看到 19 个文件、约 105 kB，包含 `lib/`（含 `executables.js`、
+`--dry-run` 应该看到 19 个文件、约 110 kB，包含 `lib/`（含 `executables.js`、
 `text.js`）、`client.js`、`cordis.patch.yml`、`icon.svg`、`locale/`、两个 README、
 `CHANGELOG.md`、`LICENSE`、`THIRD-PARTY-NOTICES.md`。`docs/` 和 `scripts/` 不在包里
 （`docs/` 只服务于仓库读者和 coding agent，`scripts/` 是测试）。

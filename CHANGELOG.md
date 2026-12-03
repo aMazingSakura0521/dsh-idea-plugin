@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.1] — 2026-12-03
+
 ### Changed
 
 - **The source reader is legible.** 12.5px on a 22px line (was 11.5px/20px), a
@@ -32,6 +34,17 @@ All notable changes to this project are documented here. The format follows
   asking the host again. A new refresh button at the right of the tab strip forgets
   that page and queries the host, which is how a class added on disk appears without
   retyping the query.
+
+### Fixed
+
+- A remembered page is reused only for the same workspace root. An empty root means
+  the session's default root, not "unknown", so a page fetched from a custom root can
+  no longer be painted under another one and list files it cannot open.
+- The refresh button beside the tabs no longer stays disabled after a search is
+  abandoned by switching views or clearing the box mid-request.
+- A remembered page drops the error left by a later, failed query instead of showing
+  it in the footer next to a successful list.
+- The code reader's font stack really does put JetBrains Mono first, as documented.
 
 ## [1.1.0] — 2026-12-03
 
