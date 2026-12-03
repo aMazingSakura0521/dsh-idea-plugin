@@ -17,9 +17,53 @@ npm test
 You do not need a running DSH to develop: the three suites in `scripts/` drive
 the real modules with fakes.
 
-To try a change inside DSH, link your clone into a profile (see the README's
-*Install → Link it into a profile by hand*), disable and re-enable the plugin row
-to reload the host half, and reload the page for the browser half.
+## The daily loop
+
+```powershell
+npm test          # host half, browser half, shortcuts — a few seconds, no DSH
+npm run lint      # node --check on every runtime file
+npm run check:docs  # every mermaid block in both READMEs still parses
+```
+
+Then look at it inside DSH. Which reload you need depends on which half you
+touched:
+
+| You changed | To see it |
+|---|---|
+| `client.js`, `locale/*.json`, `icon.svg` | reload the page (**menu → Reload page**; `F5` does nothing in the desktop window) |
+| `lib/*.js` (the host half) | Settings → Plugins → disable and re-enable the `dsh-idea-plugin` row, then reload |
+| `cordis.patch.yml` | reinstall the row (the patch is applied at install time) |
+
+`lib/` and `client.js` are separate processes, so a host-half change will not
+appear until the row is reloaded even though the browser half is live already.
+
+Logs: `%USERPROFILE%\.dsh\profiles\<profile>\.plugin-manager\logs\operation-*\`
+for installs, the DSH log for anything the plugin prints through `ctx.logger`.
+
+## Installing your clone vs installing from npm
+
+One profile holds one install per package name, and the two kinds cannot be
+swapped in place:
+
+- **linked clone** (`link:D:/…/dsh-idea-plugin`) — a directory junction, and your
+  edits are live. Use this while iterating.
+- **published package** (`^1.0.0`) — a real directory copied from the registry.
+  Use this to check what users actually get.
+
+To switch, **remove first, then install**. Installing over the other kind fails
+with `[ERR_PNPM_EPERM] … rename 'node_modules\dsh-idea-plugin_tmp_…' ->
+'node_modules\dsh-idea-plugin'`: Windows will not move a directory onto an
+existing one, and the running DSH holds the old one open. If a failed swap leaves
+the entry behind, delete it with `rmdir` (junctions) — never
+`Remove-Item -Recurse`, which can follow the junction and delete your source tree:
+
+```cmd
+rmdir "%USERPROFILE%\.dsh\profiles\desktop\node_modules\dsh-idea-plugin"
+```
+
+Release builds go out from a clean tree on `main` (see *Releasing*), not from a
+work in progress.
+
 
 ## What to change, and where
 
