@@ -40,6 +40,13 @@ window.__ModuleLoader__.load({
     const DEFAULT_PAGE_SIZE = 100
     /** How many entries the recent-files view asks the host for. */
     const RECENT_KEPT = 60
+    /** Rows each group of the merged "search everywhere" view shows. */
+    const EVERYWHERE_KEPT = 8
+    /** One tab per hierarchy: `multiple` pages need their own kind + id. */
+    const HIERARCHY_KIND = 'idea-hierarchy'
+    const HIERARCHY_ID = 'dsh-idea-plugin-hierarchy'
+    /** Two Shift presses closer than this open search everywhere (IDEA's gesture). */
+    const SHIFT_WINDOW_MS = 400
     /** Declaration-kind tabs above the results, in the order they are shown. */
     const KIND_FILTERS = ['class', 'interface', 'enum', 'annotation']
     /** How long the result list waits before fetching the preview of a new row. */
@@ -82,6 +89,39 @@ window.__ModuleLoader__.load({
       if (stored !== undefined) return stored
       if (params !== null && typeof params === 'object' && typeof params.file === 'string' && params.file !== '') return params
       return openFilesToken > 0 ? openFiles.get(openFilesToken) ?? null : null
+    }
+
+    /**
+     * Open the inheritance hierarchy of one declaration in its own tab. Both the
+     * search views and the file tab use it, so it takes the workspace explicitly
+     * instead of reading the panel's state.
+     * @param {{ name?: string, fqcn?: string, file?: string, line?: number, kind?: string }} type
+     * @param {{ root?: string, sessionId?: string }} target
+     */
+    function openHierarchyTab(type, target = {}) {
+      if (type === undefined || type === null) return false
+      const right = hostContext?.sidebarRight
+      if (right === undefined) return false
+      const fqcn = typeof type.fqcn === 'string' ? type.fqcn : ''
+      const name = typeof type.name === 'string' ? type.name : ''
+      if (fqcn === '' && name === '') return false
+      try {
+        right.openTab(HIERARCHY_KIND, {
+          params: {
+            root: typeof target.root === 'string' ? target.root : '',
+            sessionId: target.sessionId,
+            fqcn,
+            name,
+            file: typeof type.file === 'string' ? type.file : '',
+            line: Number.isInteger(type.line) ? type.line : 0,
+            kind: typeof type.kind === 'string' ? type.kind : '',
+          },
+        })
+        return true
+      } catch (cause) {
+        report('hierarchy tab', cause)
+        return false
+      }
     }
 
     /** Copy through the async clipboard, falling back to a hidden textarea. */
@@ -226,6 +266,19 @@ window.__ModuleLoader__.load({
     function requestRecentView() {
       recentRequests.version += 1
       for (const listener of recentRequests.listeners) listener()
+    }
+
+    /**
+     * The same fan-out for double Shift: the gesture is a document listener in
+     * `apply`, the merged view lives inside the mounted panel.
+     * @type {{ version: number, listeners: Set<() => void> }}
+     */
+    const everywhereRequests = { version: 0, listeners: new Set() }
+
+    /** Ask the mounted panel to switch to search everywhere and focus its input. */
+    function requestEverywhereView() {
+      everywhereRequests.version += 1
+      for (const listener of everywhereRequests.listeners) listener()
     }
 
     /** POST one JSON request to the host half and unwrap its error shape. */
@@ -1209,6 +1262,14 @@ window.__ModuleLoader__.load({
       const [recentPreviewBusy, setRecentPreviewBusy] = React.useState(false)
       const [recentBusy, setRecentBusy] = React.useState(false)
 
+      // "Search everywhere" state: one merged list of classes, files and recents.
+      const [everywhere, setEverywhere] = React.useState(null)
+      const [everywhereQuery, setEverywhereQuery] = React.useState('')
+      const [everywhereActive, setEverywhereActive] = React.useState(0)
+      const [everywhereBusy, setEverywhereBusy] = React.useState(false)
+      const [everywherePreview, setEverywherePreview] = React.useState(null)
+      const [everywherePreviewBusy, setEverywherePreviewBusy] = React.useState(false)
+
       // Git state.
       const [repo, setRepo] = React.useState(null)
       const [selected, setSelected] = React.useState('')
@@ -1243,6 +1304,17 @@ window.__ModuleLoader__.load({
         }
         recentRequests.listeners.add(listener)
         return () => { recentRequests.listeners.delete(listener) }
+      }, [])
+
+      // Double Shift (the IDEA gesture, bound in `apply`) lands on the merged
+      // view with its box focused, so a user can type straight after the gesture.
+      React.useEffect(() => {
+        const listener = () => {
+          setView('everywhere')
+          setTimeout(() => { inputRef.current?.focus?.() }, 0)
+        }
+        everywhereRequests.listeners.add(listener)
+        return () => { everywhereRequests.listeners.delete(listener) }
       }, [])
 
       React.useEffect(() => {
@@ -1516,6 +1588,104 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [recentActive, recentShown, view, root, sessionId])
 
+      // Search everywhere merges the three lists that already answer a query; it
+      // adds no walk and no parse, so a keystroke costs the same two memory
+      // lookups the single views do, run together.
+      React.useEffect(() => {
+        if (view !== 'everywhere') return undefined
+        let alive = true
+        const timer = setTimeout(() => {
+          setEverywhereBusy(true)
+          const needle = everywhereQuery.trim()
+          const tasks = [post('/recent/list', { root, sessionId, limit: RECENT_KEPT })]
+          if (needle !== '') {
+            tasks.push(post('/index/search', { root, sessionId, query: needle, limit: EVERYWHERE_KEPT, offset: 0 }))
+            tasks.push(post('/index/files', { root, sessionId, query: needle, limit: EVERYWHERE_KEPT, offset: 0 }))
+          }
+          Promise.all(tasks)
+            .then(([recentData, classData, fileData]) => {
+              if (!alive) return
+              setEverywhere({
+                recent: recentData !== null && recentData !== undefined && Array.isArray(recentData.entries) ? recentData.entries : [],
+                classes: classData !== null && classData !== undefined && Array.isArray(classData.results) ? classData.results : [],
+                files: fileData !== null && fileData !== undefined && Array.isArray(fileData.results) ? fileData.results : [],
+                totalClasses: Number(classData?.total ?? 0),
+                totalFiles: Number(fileData?.total ?? 0),
+                state: classData?.state ?? 'ready',
+              })
+              setEverywhereActive(0)
+            })
+            .catch((cause) => { if (alive) setError(String(cause.message || cause)) })
+            .finally(() => { if (alive) setEverywhereBusy(false) })
+        }, DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [view, everywhereQuery, root, sessionId, nonce])
+
+      /**
+       * The merged list, grouped the way IDEA shows it: declarations, then paths,
+       * then recently opened files. An empty box starts from the recent list, so
+       * the gesture is useful before the user types anything.
+       */
+      const everywhereGroups = React.useMemo(() => {
+        const data = everywhere
+        const needle = everywhereQuery.trim().toLowerCase()
+        const recentRows = (data === null ? [] : data.recent)
+          .filter((entry) => needle === ''
+            || `${entry.name ?? ''} ${entry.fqcn ?? ''} ${entry.file ?? ''}`.toLowerCase().includes(needle))
+          .slice(0, needle === '' ? 12 : 5)
+          .map((entry) => ({ type: 'recent', entry }))
+        const classRows = (data === null ? [] : data.classes).map((entry) => ({ type: 'class', entry }))
+        const fileRows = (data === null ? [] : data.files).map((hit) => ({
+          type: 'file',
+          entry: { file: hit.file, line: 1, name: splitPath(hit.file).name, fqcn: '', kind: '' },
+        }))
+        const groups = []
+        if (needle === '') {
+          if (recentRows.length > 0) groups.push({ key: 'recent', title: 'everywhereRecent', rows: recentRows })
+        } else {
+          if (classRows.length > 0) groups.push({ key: 'class', title: 'everywhereClasses', rows: classRows })
+          if (fileRows.length > 0) groups.push({ key: 'file', title: 'everywhereFiles', rows: fileRows })
+          if (recentRows.length > 0) groups.push({ key: 'recent', title: 'everywhereRecent', rows: recentRows })
+        }
+        return groups
+      }, [everywhere, everywhereQuery])
+
+      /** Group order is the keyboard order: ↓ walks across groups, not within one. */
+      const everywhereFlat = React.useMemo(() => {
+        const flat = []
+        for (const group of everywhereGroups) {
+          for (const row of group.rows) flat.push(row)
+        }
+        return flat
+      }, [everywhereGroups])
+
+      // The highlight previews itself, exactly like the single views.
+      React.useEffect(() => {
+        if (view !== 'everywhere') return undefined
+        const row = everywhereFlat[everywhereActive]
+        if (row === undefined) {
+          setEverywherePreview(null)
+          return undefined
+        }
+        let alive = true
+        setEverywherePreviewBusy(true)
+        const timer = setTimeout(() => {
+          post('/index/preview', { root, sessionId, file: row.entry.file, line: row.entry.line ?? 1 })
+            .then((data) => { if (alive) setEverywherePreview({ entry: row.entry, data }) })
+            .catch(() => { if (alive) setEverywherePreview(null) })
+            .finally(() => { if (alive) setEverywherePreviewBusy(false) })
+        }, PREVIEW_DEBOUNCE_MS)
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [everywhereActive, everywhereFlat, view, root, sessionId])
+
       // IDEA behaviour: the root is announced as soon as the panel opens, so a
       // cold index builds in the background even before the first keystroke.
       React.useEffect(() => {
@@ -1639,8 +1809,35 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function onFileKey(event) {
-        if (event.key === 'ArrowDown' && fileResults.length > 0) {
+      /** A merged row opens by its own kind: a path has no declaration to carry. */
+      function openEverywhereRow(row) {
+        if (row === undefined) return
+        if (row.type === 'file') {
+          openFileHit(row.entry)
+          return
+        }
+        openEntry(row.entry)
+      }
+
+      function onEverywhereKey(event) {
+        if (event.key === 'ArrowDown' && everywhereFlat.length > 0) {
+          event.preventDefault()
+          setEverywhereActive((current) => Math.min(current + 1, everywhereFlat.length - 1))
+        } else if (event.key === 'ArrowUp' && everywhereFlat.length > 0) {
+          event.preventDefault()
+          setEverywhereActive((current) => Math.max(current - 1, 0))
+        } else if (event.key === 'Enter') {
+          event.preventDefault()
+          openEverywhereRow(everywhereFlat[everywhereActive])
+        }
+      }
+
+      /** Open the type hierarchy of the highlighted declaration, in its own tab. */
+      function showHierarchy(entry) {
+        if (openHierarchyTab(entry, { root, sessionId }) !== true) setError(t('hierarchyUnavailable'))
+      }
+
+      function onFileKey(event) {        if (event.key === 'ArrowDown' && fileResults.length > 0) {
           event.preventDefault()
           setFileActive((current) => Math.min(current + 1, fileResults.length - 1))
         } else if (event.key === 'ArrowUp' && fileResults.length > 0) {
@@ -1688,6 +1885,17 @@ window.__ModuleLoader__.load({
 
       const headerBar = h('div', { style: styles.header },
         h('div', { style: styles.segmented },
+          h('button', {
+            type: 'button',
+            style: { ...styles.segment, ...(view === 'everywhere' ? styles.segmentActive : null), padding: '4px 7px' },
+            title: t('searchEverywhere'),
+            'aria-label': t('searchEverywhere'),
+            'aria-pressed': view === 'everywhere',
+            onClick: () => {
+              setView('everywhere')
+              setTimeout(() => { inputRef.current?.focus?.() }, 0)
+            },
+          }, h(Icon, { name: 'search', size: 12 })),
           segmentButton(view === 'files', t('filesTab'), () => setView('files')),
           segmentButton(view === 'search', t('searchTab'), () => setView('search')),
           segmentButton(view === 'recent', t('recentTab'), () => setView('recent')),
@@ -1703,8 +1911,8 @@ window.__ModuleLoader__.load({
         ),
       )
 
-      // Search, files and recent share one input shell; only the value, the
-      // placeholder and the key handler differ per view.
+      // Search, files, recent and the merged view share one input shell; only the
+      // value, the placeholder and the key handler differ per view.
       const inputModel = view === 'files'
         ? { placeholder: t('filePlaceholder'), value: fileQuery, change: changeFileQuery, keys: onFileKey }
         : view === 'recent'
@@ -1714,9 +1922,16 @@ window.__ModuleLoader__.load({
               change: (text) => { setRecentQuery(text); setRecentActive(0) },
               keys: onRecentKey,
             }
-          : { placeholder: t('searchPlaceholder'), value: query, change: changeQuery, keys: onSearchKey }
+          : view === 'everywhere'
+            ? {
+                placeholder: t('everywherePlaceholder'),
+                value: everywhereQuery,
+                change: (text) => { setEverywhereQuery(text); setEverywhereActive(0) },
+                keys: onEverywhereKey,
+              }
+            : { placeholder: t('searchPlaceholder'), value: query, change: changeQuery, keys: onSearchKey }
 
-      const inputRow = (view === 'search' || view === 'files' || view === 'recent')
+      const inputRow = (view === 'search' || view === 'files' || view === 'recent' || view === 'everywhere')
         ? h('div', { style: styles.inputRow },
             h('div', { style: styles.inputShell },
               h(Icon, { name: 'search', size: 13 }),
@@ -1797,6 +2012,7 @@ window.__ModuleLoader__.load({
           onContextMenu: (event) => {
             open(event, [
               menuItem(t('openInTab'), () => { openEntry(entry) }),
+              menuItem(t('hierarchyAction'), () => { showHierarchy(entry) }),
               menuItem(t('copyClass'), () => { copyEntry(entry.name, t('copyClass')) }),
               menuItem(t('copyFqcn'), () => { copyEntry(entry.fqcn, t('copyFqcn')) }),
               menuItem(t('copyPath'), () => { copyEntry(entry.file, t('copyPath')) }),
@@ -2019,6 +2235,98 @@ window.__ModuleLoader__.load({
           ),
           h('div', { style: styles.previewCol },
             PreviewPane({ t, preview: recentPreview, busy: recentPreviewBusy, onOpen: () => { openRecent(recentShown[recentActive]) } }),
+          ),
+        ),
+      )
+
+      // ----- search everywhere -------------------------------------------
+      /** One merged row; the kind decides the icon and what opening it means. */
+      const renderEverywhereRow = (row, at) => {
+        const entry = row.entry
+        const active = at === everywhereActive
+        const base = { ...styles.row, ...(active ? styles.rowActive : null) }
+        const parts = splitPath(entry.file)
+        if (row.type === 'file') {
+          return h('button', {
+            key: `everywhere:file:${entry.file}`,
+            type: 'button',
+            style: base,
+            title: entry.file,
+            onClick: () => { setEverywhereActive(at) },
+            onDoubleClick: () => { setEverywhereActive(at); openFileHit(entry) },
+            onContextMenu: (event) => {
+              open(event, [
+                menuItem(t('openInTab'), () => { openFileHit(entry) }),
+                menuItem(t('copyPath'), () => { copyEntry(entry.file, t('copyPath')) }),
+              ])
+            },
+          },
+            fileTypeTile(parts.name),
+            h('span', { style: styles.fileText },
+              h('span', { style: styles.fileName }, parts.name),
+              h('span', { style: styles.fileDir }, parts.dir),
+            ),
+          )
+        }
+        const colors = TONES[kindTone(entry.kind)]
+        const container = containerOf(entry)
+        return h('button', {
+          key: `everywhere:${row.type}:${entry.file}:${entry.line}:${entry.fqcn ?? ''}`,
+          type: 'button',
+          style: base,
+          title: locationOf(entry),
+          onClick: () => { setEverywhereActive(at) },
+          onDoubleClick: () => { setEverywhereActive(at); openEntry(entry) },
+          onContextMenu: (event) => {
+            open(event, [
+              menuItem(t('openInTab'), () => { openEntry(entry) }),
+              menuItem(t('hierarchyAction'), () => { showHierarchy(entry) }),
+              menuItem(t('copyFqcn'), () => { copyEntry(entry.fqcn, t('copyFqcn')) }),
+              menuItem(t('copyPath'), () => { copyEntry(entry.file, t('copyPath')) }),
+            ])
+          },
+        },
+          row.type === 'class'
+            ? h('span', { style: { ...styles.badge, color: colors.fg, background: colors.bg, borderColor: colors.border } }, kindLetter(entry.kind))
+            : fileTypeTile(parts.name),
+          h('span', { style: styles.fileText },
+            h('span', { style: styles.fileName }, entry.name === '' || entry.name === undefined ? parts.name : entry.name),
+            h('span', { style: styles.fileDir }, container === '' ? parts.dir : container),
+          ),
+          h('span', { style: { ...styles.fileDir, flex: '0 0 auto', maxWidth: '34%' } }, `${parts.dir}${parts.name}:${entry.line}`),
+        )
+      }
+
+      const everywhereRows = []
+      let everywhereAt = 0
+      for (const group of everywhereGroups) {
+        everywhereRows.push(h('div', { key: `everywhere:group:${group.key}`, style: styles.section },
+          h('span', { style: styles.sectionTitle }, t(group.title)),
+          h('span', { style: styles.sectionCount }, String(group.rows.length)),
+        ))
+        for (const row of group.rows) {
+          everywhereRows.push(renderEverywhereRow(row, everywhereAt))
+          everywhereAt += 1
+        }
+      }
+
+      const everywhereEmpty = everywhereQuery.trim() === ''
+        ? h('div', { style: styles.centered },
+            h('span', { style: { color: LABEL_3, opacity: '0.9' } }, h(Icon, { name: 'clock', size: 22 })),
+            h('span', { style: styles.centeredTitle }, t('emptyRecentTitle')),
+            h('span', { style: styles.centeredText }, t('everywhereHint')),
+          )
+        : h('div', { style: styles.hint }, everywhereBusy ? t('searching') : t('noResults'))
+
+      const buildEverywhereView = () => h(React.Fragment, null,
+        h('div', { style: styles.splitRow },
+          h('div', { style: styles.resultsCol },
+            everywhereGroups.length === 0
+              ? everywhereEmpty
+              : h('div', { style: styles.scroll }, h('div', { style: styles.list }, ...everywhereRows)),
+          ),
+          h('div', { style: styles.previewCol },
+            PreviewPane({ t, preview: everywherePreview, busy: everywherePreviewBusy, onOpen: () => { openEverywhereRow(everywhereFlat[everywhereActive]) } }),
           ),
         ),
       )
@@ -2397,7 +2705,9 @@ window.__ModuleLoader__.load({
               ? buildFilesView()
               : view === 'recent'
                 ? buildRecentView()
-                : buildSearchView()
+                : view === 'everywhere'
+                  ? buildEverywhereView()
+                  : buildSearchView()
         } catch (failure) {
           const message = String(failure && failure.message ? failure.message : failure)
           report(`${view} view`, failure)
@@ -2787,6 +3097,243 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** The tab title seat for `idea-hierarchy`: the type's simple name. */
+    function HierarchyTitle(props) {
+      let info = null
+      try {
+        info = props && typeof props.useTabInfo === 'function' ? props.useTabInfo() : null
+      } catch { /* the record may not be committed yet */ }
+      const navigation = info && info.tab && info.tab.navigation ? info.tab.navigation : null
+      const params = (navigation && navigation.params) || {}
+      const name = typeof params.name === 'string' && params.name !== '' ? params.name : ''
+      const fqcn = typeof params.fqcn === 'string' ? params.fqcn : ''
+      const text = name !== '' ? name : fqcn !== '' ? fqcn : 'idea-hierarchy'
+      return h('span', {
+        style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+        title: fqcn,
+      }, text)
+    }
+
+    /** The one-per-type page type: a hierarchy drills into new tabs. */
+    function hierarchyDefinition(t) {
+      return {
+        id: HIERARCHY_ID,
+        kind: HIERARCHY_KIND,
+        multiple: true,
+        title: () => t('hierarchyTab'),
+      }
+    }
+
+    /**
+     * The inheritance tab for one declaration: its direct supertypes and every
+     * transitive subtype in the workspace. A row drills (single click, new tab)
+     * or opens the source (double click), which is IDEA's Ctrl+H behaviour
+     * without a keyboard gesture of its own.
+     */
+    function HierarchyView(props) {
+      const t = props && typeof props.t === 'function' ? props.t : (key) => key
+      let params = {}
+      try {
+        const info = props && typeof props.useTabInfo === 'function' ? props.useTabInfo() : null
+        params = (info && info.tab && info.tab.navigation && info.tab.navigation.params) || {}
+      } catch { /* the record may not be committed yet */ }
+      const root = typeof params.root === 'string' ? params.root : ''
+      const sessionId = typeof params.sessionId === 'string' ? params.sessionId : undefined
+      const fqcn = typeof params.fqcn === 'string' ? params.fqcn : ''
+      const name = typeof params.name === 'string' ? params.name : ''
+      const [data, setData] = React.useState(null)
+      const [error, setError] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+      const [nonce, setNonce] = React.useState(0)
+      const { menu, open, close } = useContextMenu()
+      const { toast, show } = useToast()
+
+      React.useEffect(() => {
+        if (fqcn === '' && name === '') return undefined
+        let alive = true
+        setBusy(true)
+        post('/index/hierarchy', { root, sessionId, fqcn, name })
+          .then((reply) => {
+            if (!alive) return
+            setData(reply)
+            setError('')
+          })
+          .catch((cause) => {
+            if (!alive) return
+            setData(null)
+            setError(String(cause.message || cause))
+          })
+          .finally(() => { if (alive) setBusy(false) })
+        return () => { alive = false }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [root, sessionId, fqcn, name, nonce])
+
+      // While the index builds the answer carries progress, so keep asking until
+      // the page can actually draw a graph.
+      React.useEffect(() => {
+        if (data === null || (data.state !== 'building' && data.state !== 'idle')) return undefined
+        const timer = setTimeout(() => { setNonce((current) => current + 1) }, BUILD_POLL_MS)
+        return () => clearTimeout(timer)
+      }, [data])
+
+      function copyEntry(text, label) {
+        if (typeof text !== 'string' || text === '') return
+        void copyText(text).then((copied) => { show(copied ? `${label} ✓` : `${label} ✗`) })
+      }
+
+      function drill(type) {
+        if (type === undefined || type === null) return
+        setData(null)
+        openHierarchyTab(type, { root, sessionId })
+      }
+
+      function openSource(type) {
+        if (type === undefined || type === null || typeof type.file !== 'string' || type.file === '') return
+        const right = hostContext?.sidebarRight
+        if (right === undefined) return
+        const payload = {
+          root,
+          sessionId,
+          file: type.file,
+          line: Number.isInteger(type.line) ? type.line : 1,
+          className: typeof type.name === 'string' ? type.name : '',
+          fqcn: typeof type.fqcn === 'string' ? type.fqcn : '',
+          kind: typeof type.kind === 'string' ? type.kind : '',
+        }
+        const token = rememberFile(payload)
+        right.openTab(FILE_KIND, { params: { ...payload, token } })
+      }
+
+      const typeRow = (type, depth, key) => {
+        const parts = splitPath(type.file)
+        const colors = TONES[kindTone(type.kind)]
+        return h('button', {
+          key,
+          type: 'button',
+          style: { ...styles.row, ...(depth > 0 ? { paddingLeft: 10 + depth * 12 } : null) },
+          title: type.fqcn === '' ? parts.name : type.fqcn,
+          onClick: () => { drill(type) },
+          onDoubleClick: () => { openSource(type) },
+          onContextMenu: (event) => {
+            open(event, [
+              menuItem(t('openFile'), () => { openSource(type) }),
+              menuItem(t('hierarchyAction'), () => { drill(type) }),
+              menuItem(t('copyFqcn'), () => { copyEntry(type.fqcn, t('copyFqcn')) }),
+            ])
+          },
+        },
+          h('span', { style: { ...styles.badge, color: colors.fg, background: colors.bg, borderColor: colors.border } }, kindLetter(type.kind)),
+          h('span', { style: styles.fileText },
+            h('span', { style: styles.fileName }, type.name),
+            h('span', { style: styles.fileDir }, `${parts.dir}${parts.name}`),
+          ),
+        )
+      }
+
+      const declaration = data !== null && data.declaration !== null && data.declaration !== undefined
+        ? data.declaration
+        : null
+      const supertypes = data !== null && Array.isArray(data.supertypes) ? data.supertypes : []
+      const subtypes = data !== null && Array.isArray(data.subtypes) ? data.subtypes : []
+      const unresolved = data !== null && Array.isArray(data.unresolvedSupertypes) ? data.unresolvedSupertypes : []
+      const indexState = data !== null && typeof data.state === 'string' ? data.state : 'ready'
+
+      const header = h('div', { style: styles.fileHeader },
+        fileTypeTile(declaration !== null ? `${declaration.name}.java` : ''),
+        declaration !== null
+          ? h('span', {
+              style: styles.classChip,
+              title: declaration.fqcn,
+              onContextMenu: (event) => {
+                open(event, [
+                  menuItem(t('openFile'), () => { openSource(declaration) }),
+                  menuItem(t('copyFqcn'), () => { copyEntry(declaration.fqcn, t('copyFqcn')) }),
+                ])
+              },
+            }, declaration.name)
+          : null,
+        h('span', {
+          style: { ...styles.cardTitle, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis' },
+          title: declaration !== null ? declaration.fqcn : fqcn,
+        }, declaration !== null ? containerOf(declaration) : t('hierarchyTab')),
+        declaration !== null
+          ? h('button', {
+              type: 'button',
+              style: styles.iconButton,
+              title: t('openFile'),
+              'aria-label': t('openFile'),
+              onClick: () => { openSource(declaration) },
+            }, h(Icon, { name: 'file', size: 13 }))
+          : null,
+        h('button', {
+          type: 'button',
+          style: styles.iconButton,
+          title: t('refresh'),
+          'aria-label': t('refresh'),
+          disabled: busy,
+          onClick: () => { setNonce((current) => current + 1) },
+        }, h(Icon, { name: 'refresh', size: 13 })),
+      )
+
+      let bodyNode
+      if (error !== '') {
+        bodyNode = h('div', { style: styles.centered },
+          h('span', { style: { color: 'var(--dsw-alias-state-error-primary, #f85149)', display: 'inline-flex' } }, h(Icon, { name: 'alert', size: 22 })),
+          h('span', { style: styles.centeredTitle }, t('hierarchyFailed')),
+          h('span', { style: styles.centeredText }, error),
+        )
+      } else if (data === null) {
+        bodyNode = h('div', { style: styles.centered },
+          h('span', { style: styles.centeredText }, t('hierarchyLoading')),
+        )
+      } else if (indexState === 'building' || indexState === 'idle') {
+        bodyNode = h('div', { style: styles.centered },
+          h('span', { style: styles.centeredText },
+            fill(t('indexBuilding'), { progress: String(data.progress ?? 0), files: String(data.files ?? '?') })),
+        )
+      } else if (declaration === null) {
+        bodyNode = h('div', { style: styles.centered },
+          h('span', { style: { color: LABEL_3, opacity: '0.9' } }, h(Icon, { name: 'alert', size: 22 })),
+          h('span', { style: styles.centeredTitle }, t('hierarchyEmpty')),
+          h('span', { style: styles.centeredText }, t('hierarchyNotFound').replace('{name}', fqcn !== '' ? fqcn : name)),
+        )
+      } else {
+        const sections = []
+        sections.push(h('div', { key: 'supers:head', style: styles.section },
+          h('span', { style: styles.sectionTitle }, t('supertypes')),
+          h('span', { style: styles.sectionCount }, String(supertypes.length)),
+        ))
+        sections.push(supertypes.length === 0
+          ? h('div', { key: 'supers:none', style: styles.hint }, t('noSupertypes'))
+          : h('div', { key: 'supers:list', style: styles.list },
+              ...supertypes.map((type, at) => typeRow(type, 0, `super:${at}:${type.fqcn}`))))
+        sections.push(h('div', { key: 'subs:head', style: styles.section },
+          h('span', { style: styles.sectionTitle }, t('subtypes')),
+          h('span', { style: styles.sectionCount }, String(subtypes.length)),
+        ))
+        sections.push(subtypes.length === 0
+          ? h('div', { key: 'subs:none', style: styles.hint }, t('noSubtypes'))
+          : h('div', { key: 'subs:list', style: styles.list },
+              ...subtypes.map((type, at) => typeRow(type, Math.max(0, Number(type.depth) || 1) - 1, `sub:${at}:${type.fqcn}`))))
+        if (unresolved.length > 0) {
+          sections.push(h('div', { key: 'unresolved', style: styles.hint },
+            t('unresolvedSupertypes').replace('{names}', unresolved.join(', ')),
+          ))
+        }
+        if (data.truncated === true) {
+          sections.push(h('div', { key: 'truncated', style: styles.hint }, t('hierarchyTruncated')))
+        }
+        bodyNode = h('div', { style: styles.scroll, 'data-idea-hierarchy': '1' }, ...sections)
+      }
+
+      return h('div', { style: styles.root },
+        header,
+        bodyNode,
+        h(ContextMenu, { menu, close }),
+        toast !== '' ? h('div', { style: styles.toast }, toast) : null,
+      )
+    }
+
     return {
       inject: ['slots', 'sidebarRightTabs', 'sidebarRight', 'shortcuts', 'locale'],
       apply(ctx) {
@@ -2811,6 +3358,25 @@ window.__ModuleLoader__.load({
               noRecent: '没有匹配的最近文件',
               recentBusy: '正在读取最近记录…',
               commandRecent: '最近打开的文件',
+              searchEverywhere: '随处搜索',
+              everywherePlaceholder: '类、文件、最近打开的文件（双击 Shift 打开）',
+              everywhereHint: '输入类名、文件名或路径；类结果可右键查看继承层级，双击 Shift 随时回到这里',
+              everywhereClasses: '类',
+              everywhereFiles: '文件',
+              everywhereRecent: '最近',
+              hierarchyTab: '继承层级',
+              hierarchyAction: '查看继承层级',
+              hierarchyUnavailable: '继承层级需要工程上下文，请从类检索或随处搜索的结果里打开',
+              hierarchyFailed: '读取继承关系失败',
+              hierarchyLoading: '正在读取继承关系…',
+              hierarchyEmpty: '这个类型不在索引里',
+              hierarchyNotFound: '索引里没有 {name}：可能是外部类库、生成代码，或索引还没建完',
+              supertypes: '父类型',
+              subtypes: '子类型与实现',
+              noSupertypes: '没有父类型（直接继承 Object，或未声明）',
+              noSubtypes: '工程里没有它的子类型或实现',
+              unresolvedSupertypes: '未能在工程里定位：{names}',
+              hierarchyTruncated: '子类型太多，只列出了前 500 个',
               gitTab: 'Git',
               searchPlaceholder: '输入类名，如 OrderService / Shop-CommerceOrder',
               searchHint: '支持类名、包名/路径片段与驼峰缩写，用 - 或 / 组合（Ctrl+Shift+N 打开）',
@@ -2926,6 +3492,25 @@ window.__ModuleLoader__.load({
               noRecent: 'No matching recent files',
               recentBusy: 'Reading the recent list…',
               commandRecent: 'Recent files',
+              searchEverywhere: 'Search everywhere',
+              everywherePlaceholder: 'Classes, files and recent files (double Shift)',
+              everywhereHint: 'Type a class, a file name or a path; right-click a class to see its hierarchy, or double Shift to come back here',
+              everywhereClasses: 'Classes',
+              everywhereFiles: 'Files',
+              everywhereRecent: 'Recent',
+              hierarchyTab: 'Hierarchy',
+              hierarchyAction: 'Show hierarchy',
+              hierarchyUnavailable: 'The hierarchy needs a workspace, so open it from a class result',
+              hierarchyFailed: 'Could not read the hierarchy',
+              hierarchyLoading: 'Reading the hierarchy…',
+              hierarchyEmpty: 'This type is not in the index',
+              hierarchyNotFound: '{name} is not in the index: it may come from a library, generated code, or an unfinished build',
+              supertypes: 'Supertypes',
+              subtypes: 'Subtypes and implementations',
+              noSupertypes: 'No supertypes (it extends Object or declares none)',
+              noSubtypes: 'Nothing in the workspace extends or implements it',
+              unresolvedSupertypes: 'Not found in the workspace: {names}',
+              hierarchyTruncated: 'Too many subtypes; only the first 500 are listed',
               gitTab: 'Git',
               searchPlaceholder: 'Type a class name, e.g. OrderService / Shop-CommerceOrder',
               searchHint: 'Name, package/path fragment or camel-case initials; combine with - or / (Ctrl+Shift+N opens)',
@@ -3085,6 +3670,69 @@ window.__ModuleLoader__.load({
         } catch (cause) {
           report('fileTitle', cause)
         }
+
+        // The hierarchy tab follows the file tab: one tab per drilled type, so a
+        // click can walk up and down the graph without losing the previous step.
+        try {
+          ctx.effect(() => ctx.sidebarRightTabs.register(hierarchyDefinition(translate)), 'dsh-idea-plugin: hierarchy type')
+        } catch (cause) {
+          report('hierarchyType', cause)
+        }
+
+        try {
+          ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+            name: 'sidebar.right.pane.tab',
+            key: HIERARCHY_ID,
+            locale: NS,
+          }, HierarchyView)), 'dsh-idea-plugin: hierarchy body')
+        } catch (cause) {
+          report('hierarchyBody', cause)
+        }
+
+        try {
+          ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
+            name: 'sidebar.right.pane.tab.title',
+            key: HIERARCHY_ID,
+          }, HierarchyTitle)), 'dsh-idea-plugin: hierarchy title')
+        } catch (cause) {
+          report('hierarchyTitle', cause)
+        }
+
+        // IDEA's Search Everywhere gesture is a double tap of Shift, which no
+        // shortcut profile can express, so it is a plain window listener. The
+        // effect's disposer removes it when the plugin is disabled; the guard
+        // keeps Shift used for text selection or IME from opening the panel.
+        ctx.effect(() => {
+          if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+          let lastShift = 0
+          const onKeyDown = (event) => {
+            if (event.key !== 'Shift' || event.repeat === true) return
+            if (event.ctrlKey || event.metaKey || event.altKey) return
+            const target = event.target
+            // A Shift inside a text field is selection or IME input, not a gesture.
+            if (target !== null && target !== undefined && (target.isContentEditable === true
+              || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+              return
+            }
+            if (event.isComposing === true) return
+            const now = Date.now()
+            if (lastShift !== 0 && now - lastShift <= SHIFT_WINDOW_MS) {
+              lastShift = 0
+              try {
+                ctx.sidebarRight.openTab(KIND)
+                requestEverywhereView()
+              } catch (cause) {
+                report('everywhere', cause)
+              }
+              return
+            }
+            lastShift = now
+          }
+          window.addEventListener('keydown', onKeyDown)
+          return () => {
+            window.removeEventListener('keydown', onKeyDown)
+          }
+        }, 'dsh-idea-plugin: double Shift')
 
         // Ctrl+Shift+N opens the panel and focuses its search box — IDEA's
         // "go to file" gesture. Ctrl+N alone is the desktop's "new session".

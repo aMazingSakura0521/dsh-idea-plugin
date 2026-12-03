@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Search Everywhere** (double tap `Shift`): one view merging declarations, files,
+  and recent files into grouped, keyboard-navigable sections with per-row preview.
+  The gesture ignores Shift pressed inside text fields, with modifiers, on auto-
+  repeat, and while an IME is composing. The query costs the same two in-memory
+  lookups the single views make.
+- **Inheritance and implementation hierarchy**: the index now records each type's
+  `extends`/`implements` clauses (generics stripped, qualified names resolved via
+  the simple name, `sealed` `permits` clauses excluded). A new
+  `POST /api/index/hierarchy` route answers the direct supertypes, every transitive
+  subtype and implementation (depth-tagged, capped at 500), and the supertypes the
+  workspace could not resolve. The panel opens it from a class result's right-click
+  menu in a dedicated one-per-type tab, where a click drills down and a double
+  click opens the source.
 - **Recent files** view (`Ctrl+E`): the files opened from the panel, newest first,
   filtered by a box with the same preview and keyboard flow as the other lists.
   The list is stored on the host beside the index cache (`recent.json`), keyed by
@@ -15,6 +28,8 @@ All notable changes to this project are documented here. The format follows
   therefore survives page reloads and cleared browser storage. Only workspace-
   relative paths are accepted; a file is recorded whenever it is opened from class
   search, file search, or the Git view.
+- The index cache format moved to version 2 (supertypes); an old cache is rebuilt
+  once, automatically.
 
 ## [1.0.0] — 2026-12-02
 

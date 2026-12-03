@@ -475,6 +475,74 @@ check(
 pageIndexer.forget(pageRoot)
 rmSync(pageRoot, { recursive: true, force: true, maxRetries: 5 })
 
+// ---- P2: inheritance and implementations -----------------------------------
+// `superTypeList` has to be read out of the parse tree, not off the property
+// names: the CST groups tokens by type, so `Identifier` siblings come before
+// `Dot` siblings. These fixtures cover generics, qualified names, a bare record
+// header and an interface that extends several types.
+console.log('hierarchy:')
+const hierarchyRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-hierarchy-'))
+mkdirSync(join(hierarchyRoot, 'demo'), { recursive: true })
+writeFileSync(join(hierarchyRoot, 'demo', 'Base.java'), 'package demo;\n\npublic class Base<T> {\n}\n')
+writeFileSync(join(hierarchyRoot, 'demo', 'Leaf.java'), 'package demo;\n\npublic class Leaf extends Mid {\n}\n')
+writeFileSync(join(hierarchyRoot, 'demo', 'Mid.java'), 'package demo;\n\npublic class Mid extends Base<String> implements One, Two<Base<Integer>> {\n}\n')
+writeFileSync(join(hierarchyRoot, 'demo', 'One.java'), 'package demo;\n\npublic interface One extends Two<Base<Integer>>, java.util.List<String> {\n}\n')
+writeFileSync(join(hierarchyRoot, 'demo', 'Two.java'), 'package demo;\n\npublic interface Two<T> {\n}\n')
+writeFileSync(join(hierarchyRoot, 'demo', 'Shape.java'), 'package demo;\n\npublic sealed interface Shape permits Circle {\n}\n')
+writeFileSync(join(hierarchyRoot, 'demo', 'Circle.java'), 'package demo;\n\npublic final class Circle implements Shape {\n}\n')
+writeFileSync(join(hierarchyRoot, 'demo', 'Square.java'), 'package demo;\n\npublic record Square(int side) implements Shape {\n}\n')
+writeFileSync(join(hierarchyRoot, 'demo', 'Broken.java'), 'package demo;\n\npublic class Broken implements some.other.Missing {\n}\n')
+const hierarchyIndexer = createIndexer({ cacheDirectory: join(tmpdir(), `dsh-idea-hierarchy-cache-${String(process.pid)}`) })
+const hierarchyApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', hierarchyIndexer)
+await hierarchyIndexer.start(hierarchyRoot)
+for (let at = 0; at < 150; at += 1) {
+  const info = await hierarchyIndexer.status(hierarchyRoot)
+  if (info.state === 'ready') break
+  await new Promise((resolve) => setTimeout(resolve, 100))
+}
+const midNode = await call(hierarchyApi, { url: '/dsh-idea-plugin/api/index/hierarchy', body: { root: hierarchyRoot, fqcn: 'demo.Mid' }, index: hierarchyIndexer })
+check(
+  'supertypes are read from the AST, without generic arguments',
+  midNode.status === 200
+    && midNode.json.declaration !== null
+    && JSON.stringify(midNode.json.supertypes.map((row) => row.fqcn)) === JSON.stringify(['demo.Base', 'demo.One', 'demo.Two']),
+  JSON.stringify(midNode.json.supertypes),
+)
+check(
+  'subtypes are the direct children first',
+  midNode.json.subtypes.length === 1 && midNode.json.subtypes[0].fqcn === 'demo.Leaf' && midNode.json.subtypes[0].depth === 1,
+  JSON.stringify(midNode.json.subtypes),
+)
+const shapeNode = await call(hierarchyApi, { url: '/dsh-idea-plugin/api/index/hierarchy', body: { root: hierarchyRoot, name: 'Shape' }, index: hierarchyIndexer })
+check(
+  'every implementation shows up under the interface',
+  shapeNode.json.declaration !== null && shapeNode.json.declaration.fqcn === 'demo.Shape'
+    && shapeNode.json.subtypes.map((row) => row.fqcn).sort().join(',') === 'demo.Circle,demo.Square',
+  JSON.stringify(shapeNode.json.subtypes),
+)
+const oneNode = await call(hierarchyApi, { url: '/dsh-idea-plugin/api/index/hierarchy', body: { root: hierarchyRoot, fqcn: 'demo.One' }, index: hierarchyIndexer })
+check(
+  'a qualified supertype resolves through its simple name',
+  oneNode.json.supertypes.some((row) => row.fqcn === 'demo.Two'),
+  JSON.stringify(oneNode.json.supertypes),
+)
+const brokenNode = await call(hierarchyApi, { url: '/dsh-idea-plugin/api/index/hierarchy', body: { root: hierarchyRoot, fqcn: 'demo.Broken' }, index: hierarchyIndexer })
+check(
+  'a supertype outside the workspace is reported, not dropped',
+  brokenNode.json.unresolvedSupertypes.includes('some.other.Missing'),
+  JSON.stringify(brokenNode.json.unresolvedSupertypes),
+)
+check(
+  'an unknown type answers with no declaration, not an error',
+  (await call(hierarchyApi, { url: '/dsh-idea-plugin/api/index/hierarchy', body: { root: hierarchyRoot, fqcn: 'demo.Nope' }, index: hierarchyIndexer })).json.declaration === null,
+)
+check(
+  'the hierarchy route refuses an empty target',
+  (await call(hierarchyApi, { url: '/dsh-idea-plugin/api/index/hierarchy', body: { root: hierarchyRoot }, index: hierarchyIndexer })).status === 400,
+)
+hierarchyIndexer.forget(hierarchyRoot)
+rmSync(hierarchyRoot, { recursive: true, force: true, maxRetries: 5 })
+
 rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 rmSync(sesRoot, { recursive: true, force: true, maxRetries: 5 })
 removeTree(repo)

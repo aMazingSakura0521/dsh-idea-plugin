@@ -262,11 +262,13 @@ entry as above.
 
 Open the panel with **`Ctrl+Shift+N`**, the **expand button in the conversation
 title bar**, or the panel's **`+` -> "Search Java classes by name"** card.
-**`Ctrl+E`** opens it straight on the recent-files list.
+**`Ctrl+E`** opens it straight on the recent-files list, and a **double tap of
+`Shift`** opens **Search Everywhere** (IDEA's gesture) on the merged list.
 
 > `Ctrl+Shift+N` rather than IDEA's `Ctrl+N`: `Ctrl+N` is DSH's *new session*. In a
 > browser tab, `Ctrl+Shift+N` is a private window, so use the title-bar button or
-> the guide card there.
+> the guide card there. `Shift` used for selecting text or for IME input never
+> counts as the double tap.
 
 ### Class search
 
@@ -286,6 +288,17 @@ chips filter by declaration type; the footer picks 50 / 100 / 200 / 500 results
 per page and pages through the rest. When the current type has no match but other
 types do, the panel says how many and offers to widen the filter.
 
+### Search Everywhere
+
+**Double tap `Shift`** (or the magnifier at the left of the segmented header)
+merges three lists in one view: declarations, files, and recently opened files,
+grouped in that order. An empty box starts from the recent list, so the gesture is
+useful before typing. `Up`/`Down` walk across the groups, single click previews,
+double click opens. It runs the same two in-memory queries the single views run,
+side by side — no extra scan, no extra parse.
+
+Right-click a class result for **Show hierarchy**.
+
 ### Files
 
 The **Files** view searches every file in the project by name or path, with the
@@ -301,6 +314,23 @@ the other lists. Only files opened through the panel are recorded.
 
 > In a browser tab `Ctrl+E` may already be taken by the page and the binding is
 > rejected; the **Recent** tab always works.
+
+### Inheritance and implementations
+
+Any class result's right-click menu has **Show hierarchy**, which opens a tab with
+the type's **supertypes** (what it `extends`/`implements`) and **every transitive
+subtype and implementation** in the workspace, indented by depth. A single click
+drills into that type's own hierarchy; a double click opens its source. Types
+outside the workspace (library classes) are listed as *not found in the workspace*
+rather than silently dropped, and a sealed interface's `permits` list is not
+counted as an `extends` clause.
+
+The hierarchy comes from the declared `extends`/`implements` clauses the index
+already parses, so it needs no language server and costs nothing at query time.
+Method-level *find overrides* is not implemented: matching methods across types
+without a compiler's symbol table is an approximation, and a wrong answer is
+worse than none.
+
 
 ### Source tabs
 

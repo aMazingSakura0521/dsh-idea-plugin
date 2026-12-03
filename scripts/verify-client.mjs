@@ -77,9 +77,19 @@ const React = {
 /** A tab record the assertion helpers can walk. */
 const tree = () => null
 
+/** Page-level keydown listeners, recorded so the double-Shift gesture is testable. */
+const windowListeners = new Map()
+
 globalThis.window = {
-  addEventListener() {},
-  removeEventListener() {},
+  addEventListener(type, handler) {
+    const list = windowListeners.get(type) ?? []
+    list.push(handler)
+    windowListeners.set(type, list)
+  },
+  removeEventListener(type, handler) {
+    const list = windowListeners.get(type) ?? []
+    windowListeners.set(type, list.filter((entry) => entry !== handler))
+  },
   __ModuleLoader__: {
     load({ id, factory }) {
       loaded = { id, exports: factory((name) => (name === 'react' ? React : undefined)) }
@@ -154,6 +164,21 @@ const replies = {
       { number: 8, text: '  // Hello again' },
       { number: 9, text: '}' },
     ],
+  },
+  '/index/hierarchy': {
+    state: 'ready',
+    root: 'D:/repo',
+    query: 'demo.Hello',
+    ms: 2,
+    truncated: false,
+    declaration: { name: 'Hello', kind: 'class', fqcn: 'demo.Hello', file: 'src/Hello.java', line: 7 },
+    supertypes: [
+      { name: 'Base', kind: 'class', fqcn: 'demo.Base', file: 'src/Base.java', line: 3 },
+    ],
+    subtypes: [
+      { name: 'HelloKid', kind: 'class', fqcn: 'demo.HelloKid', file: 'src/HelloKid.java', line: 5, depth: 1 },
+    ],
+    unresolvedSupertypes: ['some.other.Missing'],
   },
   '/index/files': {
     state: 'ready',
@@ -280,6 +305,22 @@ function text(node) {
   return list.map((child) => text(child)).join(' ')
 }
 
+/** Fire one synthetic keydown at every page-level listener (the double Shift). */
+function dispatchKey(init) {
+  const event = {
+    key: '',
+    repeat: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    isComposing: false,
+    target: null,
+    ...init,
+  }
+  for (const listener of windowListeners.get('keydown') ?? []) listener(event)
+}
+
 check('the bundle registers under the package name', loaded !== null && loaded.id === 'dsh-idea-plugin', loaded && loaded.id)
 const bundle = loaded ? loaded.exports : {}
 check('the bundle exposes inject and apply', Array.isArray(bundle.inject) && typeof bundle.apply === 'function')
@@ -342,6 +383,16 @@ check('the body key matches the tab type id', panelBody !== undefined && panelBo
 check('a file tab type exists and is one-per-open', fileTab !== undefined && fileTab.multiple === true && fileTab.kind === 'idea-file', JSON.stringify(fileTab))
 check('the file body is registered', fileBody !== undefined && fileBody.options.name === 'sidebar.right.pane.tab')
 check('the file title seat is registered', fileTitle !== undefined && fileTitle.options.name === 'sidebar.right.pane.tab.title', JSON.stringify(fileTitle && fileTitle.options))
+const hierarchyTab = record.tabs.find((definition) => definition.kind === 'idea-hierarchy')
+const hierarchyBody = record.bodies.find((entry) => entry.options.key === 'dsh-idea-plugin-hierarchy')
+const hierarchyTitle = record.titles.find((entry) => entry.options.key === 'dsh-idea-plugin-hierarchy')
+check('a hierarchy tab type exists and is one-per-type', hierarchyTab !== undefined && hierarchyTab.multiple === true && hierarchyTab.kind === 'idea-hierarchy', JSON.stringify(hierarchyTab))
+check(
+  'the hierarchy body and title seat are registered',
+  hierarchyBody !== undefined && hierarchyBody.options.name === 'sidebar.right.pane.tab'
+    && hierarchyTitle !== undefined && hierarchyTitle.options.name === 'sidebar.right.pane.tab.title',
+  JSON.stringify({ bodies: hierarchyBody && hierarchyBody.options, titles: hierarchyTitle && hierarchyTitle.options }),
+)
 check('Ctrl+Shift+N is registered as a command', record.shortcuts !== null && record.shortcuts.id === 'dsh-idea-plugin.search', record.shortcuts && record.shortcuts.id)
 check(
   'Ctrl+Shift+N opens the panel and focuses search',
@@ -353,7 +404,7 @@ check(
   })(),
   JSON.stringify(record.opened),
 )
-check('every registration is disposable', record.effects.length === 8, JSON.stringify(record.effects))
+check('every registration is disposable', record.effects.length === 12, JSON.stringify(record.effects))
 
 const recentCommand = record.shortcutList.find((command) => command.id === 'dsh-idea-plugin.recent')
 check('Ctrl+E is registered as its own command', recentCommand !== undefined && recentCommand.id === 'dsh-idea-plugin.recent', JSON.stringify(record.shortcutList.map((command) => command.id)))
@@ -655,6 +706,76 @@ try {
   recentError = String(cause && cause.message ? cause.message : cause)
 }
 check('the Recent view asks the host for its list and renders it', recentError === '', `${recentError} | text=${recentText.slice(-300)} | body=${JSON.stringify(recentCall && recentCall.body)}`)
+
+// Search Everywhere: the double-Shift gesture opens the panel in the merged
+// view, and typing there groups classes, files and recent files together.
+let everywhereError = ''
+let everywhereText = ''
+let everywhereOpened = 0
+try {
+  record.opened.length = 0
+  const panel = await mount(panelBody.Component, panelProps)
+  // One Shift, then one inside a text field: neither is the gesture.
+  dispatchKey({ key: 'Shift', shiftKey: true })
+  await panel.settle()
+  dispatchKey({ key: 'Shift', shiftKey: true, target: { tagName: 'INPUT', isContentEditable: false } })
+  await panel.settle()
+  const afterNoise = record.opened.length
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  dispatchKey({ key: 'Shift', shiftKey: true })
+  dispatchKey({ key: 'Shift', shiftKey: true })
+  let view = await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:everywherePlaceholder')
+  const emptyText = text(view)
+  if (input === undefined) everywhereError = 'double Shift did not switch the view'
+  else if (!emptyText.includes('t:everywhereRecent') || !emptyText.includes('Recent.java')) everywhereError = `recent group missing before typing (text=${JSON.stringify(emptyText.slice(0, 160))})`
+  else {
+    input.props.onChange({ target: { value: 'Hello' } })
+    await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    view = await panel.settle()
+    everywhereText = text(view)
+    everywhereOpened = record.opened.length
+    if (afterNoise !== 0) everywhereError = 'a single Shift opened the panel'
+    else if (!everywhereText.includes('t:everywhereClasses') || !everywhereText.includes('HelloService')) everywhereError = 'class group missing'
+    else if (!everywhereText.includes('t:everywhereFiles') || !everywhereText.includes('HelloGuide.md')) everywhereError = 'file group missing'
+    else if (!record.opened.some((entry) => entry.kind === 'idea-search')) everywhereError = 'the panel was not opened'
+  }
+} catch (cause) {
+  everywhereError = String(cause && cause.message ? cause.message : cause)
+}
+check('double Shift opens the merged search everywhere view', everywhereError === '', `${everywhereError} | text=${everywhereText.slice(-240)} | opened=${String(everywhereOpened)}`)
+
+// The hierarchy tab: supertypes on top, subtypes indented below, unresolved
+// names called out, and a click drills into a new hierarchy tab.
+let hierarchyError = ''
+let hierarchyText = ''
+let drilled = false
+try {
+  record.opened.length = 0
+  const view = await mount(hierarchyBody.Component, {
+    t: (key) => `t:${key}`,
+    useTabInfo: () => ({ tab: { navigation: { params: { root: 'D:/repo', fqcn: 'demo.Hello', name: 'Hello' } } } }),
+  })
+  hierarchyText = text(view.node)
+  if (view.error !== '') hierarchyError = view.error
+  else if (!hierarchyText.includes('t:supertypes') || !hierarchyText.includes('Base')) hierarchyError = 'supertypes missing'
+  else if (!hierarchyText.includes('t:subtypes') || !hierarchyText.includes('HelloKid')) hierarchyError = 'subtypes missing'
+  else if (!hierarchyText.includes('t:unresolvedSupertypes')) hierarchyError = 'unresolved supertypes missing'
+  const row = nodes(view.node).find((candidate) => candidate.type === 'button' && text(candidate).includes('HelloKid'))
+  if (row === undefined) hierarchyError = hierarchyError || 'no subtype row'
+  else {
+    row.props.onClick()
+    drilled = record.opened.some((entry) => entry.kind === 'idea-hierarchy'
+      && entry.params && entry.params.fqcn === 'demo.HelloKid')
+  }
+} catch (cause) {
+  hierarchyError = String(cause && cause.message ? cause.message : cause)
+}
+check('the hierarchy tab lists supertypes, subtypes and unresolved names', hierarchyError === '', `${hierarchyError} | text=${hierarchyText.slice(-240)}`)
+check('clicking a subtype drills into another hierarchy tab', drilled)
 
 // Environment check: a healthy install says nothing, a broken one says what and
 // how to fix it — the difference between "empty panel" and "install git".
