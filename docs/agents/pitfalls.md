@@ -13,6 +13,7 @@ Read this when something fails in a way that does not match the code.
 | `git push` "fails" with exit 1 | PowerShell reports successful push output as a `NativeCommandError`. Verify with `git ls-remote`. |
 | Panel blank after an update | The page cached the client bundle; reload the page (menu → Reload page). |
 | `F5` does nothing | Expected in the desktop window; use menu → Reload page. |
+| `npm publish` "succeeded" but the version never appears | `... | Select-Object -First N` stops the upstream native command, killing npm mid-publish. Never pipe `npm publish`/`git push` through `-First`; use `Select-Object -Last N` or `*>&1` with a tail. |
 
 ## Removing a linked install safely
 
