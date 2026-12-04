@@ -1,6 +1,6 @@
 {
   "name": "dsh-idea-plugin",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "IDEA-style class and file search (Ctrl+Shift+N) plus a read-only Git explorer in the DSH right sidebar",
   "license": "MIT",
   "author": "dsh-idea-plugin contributors",
