@@ -672,6 +672,168 @@ check('POST /index/text reports the scan', textReply.status === 200 && textReply
 check('POST /index/text refuses an empty query', (await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: textRoot, query: '   ' } })).status === 400)
 check('POST /index/text refuses a broken pattern', (await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: textRoot, query: '(', regex: true } })).status === 400)
 
+// ---- P5: the scan reports its coverage and can be continued ------------------
+// A monorepo does not fit in one 8 s budget: the scan stops mid-list and must say
+// where it stopped, otherwise a hit past the cut looks exactly like "no such
+// text". These pin the cursor, the ordering that keeps the useful files first,
+// and the budget clamp.
+console.log('text scan coverage:')
+const scanRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-text-page-'))
+mkdirSync(join(scanRoot, 'src'), { recursive: true })
+/** Fifty needle lines in one file: the per-file cap, so the totals are exact. */
+const fiftyLines = (needle) => Array.from({ length: 50 }, (_unused, at) => `${needle} ${at}`).join('\n') + '\n'
+for (let at = 1; at <= 8; at += 1) {
+  writeFileSync(join(scanRoot, 'src', `Bulk${at}.java`), fiftyLines('CAPNEEDLE'))
+}
+// The hit that sits past the first cut, and a unique one so the continuation is
+// the only way to see it.
+writeFileSync(join(scanRoot, 'src', 'Late.java'), 'class Late {\n  String token = "CAPNEEDLE LateToken";\n}\n')
+// Non-source files listed first: the partition has to move them last, or the
+// budget would be spent on logs and binaries instead of code.
+writeFileSync(join(scanRoot, 'aaa.log'), fiftyLines('CAPNEEDLE'))
+writeFileSync(join(scanRoot, 'aaa.bin'), Buffer.from([0x00, 0x01, 0x43, 0x41, 0x50]))
+// An explicit listing keeps the order under test independent of readdir order.
+const scanFilesList = ['aaa.log', 'aaa.bin', ...Array.from({ length: 8 }, (_unused, at) => `src/Bulk${at + 1}.java`), 'src/Late.java']
+
+const scanPage1 = await searchText(scanRoot, { query: 'CAPNEEDLE', files: scanFilesList })
+check('a capped scan reports where it stopped', scanPage1.capped === true && scanPage1.partial === true && scanPage1.next === 6, JSON.stringify({ capped: scanPage1.capped, partial: scanPage1.partial, next: scanPage1.next, total: scanPage1.total }))
+check('the reply carries the candidate count', scanPage1.totalFiles === 11, JSON.stringify({ totalFiles: scanPage1.totalFiles, files: scanPage1.files }))
+check('the scan counts what it actually read', scanPage1.files === 7, JSON.stringify({ files: scanPage1.files, totalFiles: scanPage1.totalFiles }))
+check('source files are scanned before logs and binaries', scanPage1.matches[0]?.file.startsWith('src/Bulk') === true, JSON.stringify(scanPage1.matches[0]?.file))
+check('the order is stable across calls', (await searchText(scanRoot, { query: 'CAPNEEDLE', files: scanFilesList })).matches[0]?.file === scanPage1.matches[0]?.file)
+
+// Walk the workspace the way the panel does: continue from `next` until null.
+const scanRest = []
+let scanCursor = scanPage1.next
+let guard = 0
+while (scanCursor !== null && guard < 10) {
+  const page = await searchText(scanRoot, { query: 'CAPNEEDLE', files: scanFilesList, start: scanCursor })
+  scanRest.push(...page.matches)
+  scanCursor = page.next
+  guard += 1
+}
+check('continuing reaches the end of the workspace', scanCursor === null, JSON.stringify({ scanCursor, rounds: guard + 1 }))
+check('a hit past the first cut is found by continuing', scanRest.some((match) => match.file === 'src/Late.java'), JSON.stringify(scanRest.map((match) => match.file).slice(0, 3)))
+const scanHits = new Set([...scanPage1.matches, ...scanRest].map((match) => `${match.file}:${match.line}:${match.column}`))
+check('the two pages together hold every hit once', scanPage1.total + scanRest.length === scanHits.size && scanHits.size === 451, JSON.stringify({ first: scanPage1.total, scanRest: scanRest.length, unique: scanHits.size }))
+const late = await searchText(scanRoot, { query: 'LateToken', files: scanFilesList })
+check('a unique hit is found in a single page', late.total === 1 && late.next === null, JSON.stringify({ total: late.total, next: late.next }))
+
+// The listing is refreshed in the background while the user is looking at a
+// page, so the cursor has to be a path, not a bare index: dropping one file
+// before it shifts every later index by one and would skip a whole file.
+check('the cursor names the file it stopped at', scanPage1.nextFile === 'src/Bulk7.java', String(scanPage1.nextFile))
+const shiftedList = scanFilesList.filter((rel) => rel !== 'src/Bulk2.java')
+const shifted = await searchText(scanRoot, { query: 'CAPNEEDLE', files: shiftedList, start: scanPage1.next, startFile: scanPage1.nextFile })
+check('a refreshed listing resumes at the same file', shifted.matches[0]?.file === 'src/Bulk7.java', JSON.stringify(shifted.matches.slice(0, 2).map((match) => match.file)))
+const shiftedAll = [...scanPage1.matches, ...shifted.matches]
+let shiftedCursor = shifted.next
+let shiftedNextFile = shifted.nextFile
+let shiftedGuard = 0
+while (shiftedCursor !== null && shiftedGuard < 10) {
+  const page = await searchText(scanRoot, { query: 'CAPNEEDLE', files: shiftedList, start: shiftedCursor, startFile: shiftedNextFile })
+  shiftedAll.push(...page.matches)
+  shiftedCursor = page.next
+  shiftedNextFile = page.nextFile
+  shiftedGuard += 1
+}
+const shiftedUnique = new Set(shiftedAll.map((match) => `${match.file}:${match.line}:${match.column}`))
+check('a refreshed listing loses no file', shiftedUnique.size === 451, JSON.stringify({ unique: shiftedUnique.size, rounds: shiftedGuard + 1 }))
+// An unknown path must not lose the cursor: the index is still the fallback.
+const unknownFile = await searchText(scanRoot, { query: 'CAPNEEDLE', files: shiftedList, start: 6, startFile: 'src/Deleted.java' })
+check('an unknown cursor file falls back to the index', unknownFile.matches[0]?.file === 'src/Bulk8.java', JSON.stringify(unknownFile.matches.slice(0, 1).map((match) => match.file)))
+
+// `covered` advances the cursor, so coverage adds up without counting a file
+// twice; `files` counts what was opened and therefore re-counts the cursor file.
+check('the reply counts the positions it covered', scanPage1.covered === scanPage1.next, JSON.stringify({ covered: scanPage1.covered, next: scanPage1.next }))
+const coveredSum = scanPage1.covered + (await searchText(scanRoot, { query: 'CAPNEEDLE', files: scanFilesList, start: 6 })).covered
+check('coverage adds up to the candidate count', coveredSum === scanPage1.totalFiles, JSON.stringify({ coveredSum, totalFiles: scanPage1.totalFiles }))
+
+// A file with more hits than one page keeps is reported, not silently clipped.
+const fileCapRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-text-fc-'))
+writeFileSync(join(fileCapRoot, 'Many.java'), fiftyLines('MANYNEEDLE') + Array.from({ length: 10 }, (_unused, at) => `MANYNEEDLE extra ${at}`).join('\n') + '\n')
+writeFileSync(join(fileCapRoot, 'Exact.java'), fiftyLines('EXACTNEEDLE'))
+const many = await searchText(fileCapRoot, { query: 'MANYNEEDLE', files: ['Many.java'] })
+check('a clipped file is reported', many.fileCapped === 1 && many.total === 50 && many.next === null, JSON.stringify({ fileCapped: many.fileCapped, total: many.total, next: many.next }))
+const exact = await searchText(fileCapRoot, { query: 'EXACTNEEDLE', files: ['Exact.java'] })
+check('a file at the cap is not called clipped', exact.fileCapped === 0 && exact.total === 50, JSON.stringify({ fileCapped: exact.fileCapped, total: exact.total }))
+// A minified file can hold every hit on one physical line, so the clip probe has
+// to read the rest of that line too — looking only at the lines below it would
+// report 50 rows, no notice and a finished page.
+writeFileSync(join(fileCapRoot, 'OneLine.java'), `${Array.from({ length: 60 }, () => 'LINENEEDLE').join(' ')}\n`)
+const oneLine = await searchText(fileCapRoot, { query: 'LINENEEDLE', files: ['OneLine.java'] })
+check('a clip on a single line is reported', oneLine.fileCapped === 1 && oneLine.total === 50, JSON.stringify({ fileCapped: oneLine.fileCapped, total: oneLine.total }))
+rmSync(fileCapRoot, { recursive: true, force: true, maxRetries: 5 })
+
+const scanBudget = async (asked) => (await searchText(textRoot, { query: 'zzqx-none', budgetMs: asked })).budgetMs
+check('a negative budget is clamped up', (await scanBudget(-5)) === 1000, String(await scanBudget(-5)))
+check('an enormous budget is clamped down', (await scanBudget(60 * 60 * 1000)) === 60000, String(await scanBudget(60 * 60 * 1000)))
+check('a nonsense budget falls back to the default', (await scanBudget('abc')) === 8000, String(await scanBudget('abc')))
+check('the default budget is reported', (await scanBudget(undefined)) === 8000, String(await scanBudget(undefined)))
+
+const scanComplete = await searchText(textRoot, { query: 'Hello world' })
+check('a complete scan says so', scanComplete.partial === false && scanComplete.next === null && scanComplete.totalFiles === scanComplete.files, JSON.stringify({ partial: scanComplete.partial, next: scanComplete.next, files: scanComplete.files, totalFiles: scanComplete.totalFiles }))
+
+// The route feeds the scan the indexer's listing, so warm it first, then check
+// only what does not depend on that walk's order.
+await waitForPaths(indexer, scanRoot)
+const pagedRoute = await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: scanRoot, query: 'CAPNEEDLE', start: 2, budgetMs: 60000 } })
+check('POST /index/text passes the budget through', pagedRoute.status === 200 && pagedRoute.json.budgetMs === 60000 && pagedRoute.json.totalFiles === 11, JSON.stringify({ status: pagedRoute.status, budgetMs: pagedRoute.json.budgetMs, totalFiles: pagedRoute.json.totalFiles }))
+// A 200 alone would pass with a cursor that silently skips files, so the reply
+// itself has to show that the head of the list was scanned.
+const negativeRoute = await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: scanRoot, query: 'LateToken', start: -3 } })
+check('POST /index/text clamps a negative cursor', negativeRoute.status === 200 && negativeRoute.json.total === 1 && negativeRoute.json.matches?.[0]?.file === 'src/Late.java' && negativeRoute.json.files === negativeRoute.json.totalFiles, JSON.stringify({ status: negativeRoute.status, total: negativeRoute.json.total, first: negativeRoute.json.matches?.[0]?.file, files: negativeRoute.json.files, totalFiles: negativeRoute.json.totalFiles }))
+const pastEnd = await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: scanRoot, query: 'CAPNEEDLE', start: 999999 } })
+// A negative cursor must not skip the head of the list: the scan has to answer
+// exactly what `start: 0` answers, or a "complete" reply would be showing only
+// part of the workspace.
+const negative = await searchText(scanRoot, { query: 'LateToken', files: scanFilesList, start: -3 })
+const fromStart = await searchText(scanRoot, { query: 'LateToken', files: scanFilesList })
+check('a negative cursor scans from the start', negative.total === fromStart.total && negative.matches[0]?.file === fromStart.matches[0]?.file && negative.files === fromStart.files && negative.partial === false, JSON.stringify({ negative: negative.total, fromStart: fromStart.total, first: negative.matches[0]?.file, files: negative.files, startFiles: fromStart.files, partial: negative.partial }))
+check('a cursor past the end answers empty instead of failing', pastEnd.status === 200 && pastEnd.json.total === 0 && pastEnd.json.next === null, JSON.stringify({ total: pastEnd.json.total, next: pastEnd.json.next }))
+// `startFile` wins over the index, and the route has to forward it: a cursor past
+// the end plus a path is how a refreshed listing is resumed in practice.
+const byFile = await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: scanRoot, query: 'LateToken', start: 999999, startFile: 'src/Late.java' } })
+check('POST /index/text forwards the cursor file', byFile.status === 200 && byFile.json.total === 1 && byFile.json.matches?.[0]?.file === 'src/Late.java', JSON.stringify({ status: byFile.status, total: byFile.json.total, first: byFile.json.matches?.[0]?.file }))
+const clampedRoute = await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: scanRoot, query: 'zzqx-none', budgetMs: 3600000 } })
+check('POST /index/text clamps the budget', clampedRoute.status === 200 && clampedRoute.json.budgetMs === 60000, JSON.stringify({ budgetMs: clampedRoute.json.budgetMs }))
+// A listing can also *gain* files above the cursor. Resuming at the shifted path
+// would start after the files in between, so the index the caller sent stays a
+// floor: re-reading a file is free (the panel drops the duplicate), skipping it
+// is not.
+writeFileSync(join(scanRoot, 'src', 'New0.java'), 'class New0 {\n  String token = "CAPNEEDLE";\n}\n')
+writeFileSync(join(scanRoot, 'src', 'New1.java'), 'class New1 {\n  String token = "CAPNEEDLE";\n}\n')
+const grownList = ['src/New0.java', 'src/New1.java', ...scanFilesList]
+const grown = await searchText(scanRoot, { query: 'CAPNEEDLE', files: grownList, start: scanPage1.next, startFile: scanPage1.nextFile })
+check('a listing that grew above the cursor skips nothing', grown.matches[0]?.file === 'src/Bulk5.java', JSON.stringify(grown.matches.slice(0, 2).map((match) => match.file)))
+rmSync(join(scanRoot, 'src', 'New0.java'), { force: true })
+rmSync(join(scanRoot, 'src', 'New1.java'), { force: true })
+// A capped listing has to reach the reply: the panel decides from `truncatedFiles`
+// whether it may claim the whole workspace, so dropping the flag here would let a
+// partial listing pass as complete and hide the coverage strip.
+const cappedRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-text-capped-'))
+const cappedCache = join(tmpdir(), `dsh-idea-text-capped-cache-${String(process.pid)}`)
+writeFileSync(join(cappedRoot, 'Only.java'), 'class Only {\n  String token = "CAPPEDNEEDLE";\n}\n')
+const cappedIndexer = createIndexer({
+  cacheDirectory: cappedCache,
+  list: async () => ({ files: ['Only.java'], truncated: true, timedOut: false, skipped: 0, ms: 1 }),
+})
+const cappedApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', cappedIndexer)
+await waitForPaths(cappedIndexer, cappedRoot)
+const cappedReply = await call(cappedApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: cappedRoot, query: 'CAPPEDNEEDLE' }, index: cappedIndexer })
+check('a capped listing reaches the text reply', cappedReply.status === 200 && cappedReply.json.total === 1 && cappedReply.json.partial === true && cappedReply.json.truncatedFiles === true, JSON.stringify({ total: cappedReply.json.total, partial: cappedReply.json.partial, truncatedFiles: cappedReply.json.truncatedFiles }))
+// The listing identity is what lets a scan say the list moved under it. An index
+// cannot promise completeness across two listings: a file added above the cursor
+// is behind every position the cursor knows, so the reply has to say so.
+const movedRoute = await call(cappedApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: cappedRoot, query: 'CAPPEDNEEDLE', listing: 123456 }, index: cappedIndexer })
+check('a page from a different listing is marked as moved', movedRoute.status === 200 && movedRoute.json.listingMoved === true, JSON.stringify({ moved: movedRoute.json.listingMoved, listing: movedRoute.json.listingId }))
+const sameRoute = await call(cappedApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: cappedRoot, query: 'CAPPEDNEEDLE', listing: cappedReply.json.listingId }, index: cappedIndexer })
+check('a page from the same listing is not', sameRoute.status === 200 && sameRoute.json.listingMoved === false, JSON.stringify({ moved: sameRoute.json.listingMoved }))
+const firstRoute = await call(cappedApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: cappedRoot, query: 'CAPPEDNEEDLE' }, index: cappedIndexer })
+check('the first page of a scan is never moved', firstRoute.status === 200 && firstRoute.json.listingMoved === false && Number(firstRoute.json.listingId) > 0, JSON.stringify({ moved: firstRoute.json.listingMoved, listing: firstRoute.json.listingId }))
+cappedIndexer.dispose()
+rmSync(cappedRoot, { recursive: true, force: true, maxRetries: 5 })
+
 // ---- P2: IDEA-style matching, including path-qualified patterns ------------
 console.log('matching:')
 const shop = { name: 'CommerceOrderHandler', fqcn: 'com.example.shop.order.CommerceOrderHandler', file: 'src/main/java/com/example/shop/order/CommerceOrderHandler.java' }

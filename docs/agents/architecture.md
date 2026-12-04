@@ -20,7 +20,7 @@ through `connection.requestRejection` and fails closed when the service is absen
 | `/index/files` | path search over the walked tree, paged |
 | `/index/preview` · `/index/file` | fenced file reads for the preview pane and the file tab |
 | `/index/hierarchy` | supertypes, transitive subtypes, unresolved parents |
-| `/index/text` | content scan of the workspace (`lib/text.js`), `IDEA_BAD_QUERY`/`IDEA_BAD_PATTERN` |
+| `/index/text` | content scan of the workspace (`lib/text.js`), `IDEA_BAD_QUERY`/`IDEA_BAD_PATTERN`; takes `start`/`startFile`/`budgetMs` (clamped 1–60 s) and returns `totalFiles`, `covered`, `next`, `nextFile`, `budgetMs` so a scan too big for one budget continues instead of lying. `startFile` is the cursor that survives a refreshed listing (the indexer replaces its list in the background); `covered` is the positions a page advanced past, so page counts add up without re-counting the boundary file; `fileCapped` says a file held more hits than one page keeps; `truncatedFiles` (the listing itself was capped, so there is no honest total) is forwarded from `indexer.paths` and keeps the coverage strip up even after a page finishes. `listingId`/`listing` (hash of the file list, from `indexer.paths`) + the reply's `listingMoved` are the completeness contract: a page read against a *different* list can be appended to, but never added up into "read everything" — a file inserted above the cursor is behind every position the cursor knows, so the panel offers a fresh scan instead of a total |
 | `/recent/list` · `/recent/touch` | recent-files store beside the index cache |
 
 ### Route rules

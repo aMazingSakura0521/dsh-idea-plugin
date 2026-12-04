@@ -314,18 +314,37 @@ same preview, tab opening, and paging.
 ### Text
 
 The **Text** view (or **`Ctrl+Shift+F`**) searches **inside** files, the way
-IDEA's *Find in Path* does. Type a message or a fragment — `未获取到平台应用对象`,
+IDEA's *Find in Path* does. Type a message or a fragment — `order not found`,
 `TODO`, a log line — and every file whose contents match is listed once per
 matching line, grouped by file, with the line number and the matched line shown.
 Double click (or `Enter`) opens the file at that line.
 
-Two switches sit under the box: **Match case** and **Regex**. Results are capped
-at 300 matches and the scan at a time budget, so a keystroke never queues behind a
-monorepo walk; when either cap is hit the list says so instead of pretending to be
-complete. `node_modules`, `target`, `build`, `.git` and the other build output
+Two switches sit under the box: **Match case** and **Regex**. Each page is capped
+at 300 matches and at a time budget (8 s by default, clamped to 1–60 s), so a
+keystroke never queues behind a monorepo walk. A big workspace takes
+**more than one scan**, so the list never claims to be complete when it is not:
+the strip under the box reads *Scanned 12000 / 54922 files* and offers
+**Scan the rest of the workspace**, which continues from the exact position the
+previous scan stopped at (by file name, so a refreshed file list cannot move the
+anchor) and appends what it finds — a *full page* is not the end of the results.
+When nothing matches but files remain unread, the empty state says that instead
+of "no matching text", and a file whose hits exceed the 50-per-file page is
+called out rather than quietly shortened. If the file list changes mid-scan, the
+strip says so and offers **Scan again**: a position measured against one list
+promises nothing about another, and a file added above the cursor is unreachable
+by index. When the file listing itself hit its cap the strip keeps saying
+*Scanned N files* — no total, because there is none — even once a page looks
+finished.
+
+`node_modules`, `target`, `build`, `.git` and the other build output
 directories are skipped exactly as in the index, files above 1 MiB are read up to
 1 MiB, and anything whose first bytes contain a NUL byte (jars, class files,
-images) is skipped as binary.
+images) is skipped as binary. Source extensions are scanned before documents,
+logs and binaries, so a partial scan spends its budget on code first. Two honest
+limits: the counter says how many files were *opened*, so a binary or a UTF-16
+file that decodes as binary counts as scanned although it cannot match, and the
+time budget is checked between batches, so one very large file can push a page
+past it.
 
 Unlike the declaration index this is a **scan, not an index**: nothing is cached,
 so an edit is visible on the next query without waiting for a rebuild — and a
@@ -463,8 +482,9 @@ drop declarations. The numbers and the remaining phases are in
 
 - **Java declarations only** for class search (`.java`). File search covers every
   file; TypeScript / Python / C# declaration indexing is future work.
-- **Text search reads files per query**, not from an index: it is capped at 300
-  matches and a time budget, and a pattern cannot span a line boundary.
+- **Text search reads files per query**, not from an index: one page is capped at
+  300 matches and a time budget, a workspace bigger than that needs *Scan the rest*,
+  and a pattern cannot span a line boundary.
 - The hierarchy is built from declared `extends`/`implements` clauses, so it knows
   the types your workspace contains. A supertype from a dependency is shown as
   "not found in the workspace", and method-level *find overrides* is not offered

@@ -6,6 +6,83 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.2] — 2026-12-04
+
+### Fixed
+
+- **A big workspace no longer reports "no matching text" for text it never read.**
+  One scan is bounded by a time budget (8 s) and 300 matches, and on a 54,922-file
+  repository that covered roughly 30 % of the files: a string that lives past the
+  cut was simply invisible, and if the budget expired before the first hit the panel
+  showed 「没有匹配的文本」 even though most of the workspace had not been read. The
+  scan now reports `totalFiles`, `next` and `budgetMs`, the panel shows
+  *Scanned 12000 / 54922 files* with a **Scan the rest of the workspace** button
+  that resumes from `next` (20 s per continuation), and a partial scan with no hits
+  says it is partial instead of claiming the text does not exist.
+- **A capped file listing no longer invents a total.** When the workspace walk hits
+  its 400,000-file cap there is no honest "N / N", so the strip reports the files it
+  read only and offers no continue button that would send nothing.
+- **A continuation belongs to the query that asked for it.** Refining or clearing
+  the box while a continuation was on the wire appended the previous query's matches
+  to the new list — or scanned the new query from the old cursor, silently skipping
+  the files before it. The reply is now dropped unless it still belongs to the page
+  on screen, and the button is disabled while a scan is running.
+- **A continuation that lands while the file listing is being rebuilt no longer
+  looks like a finished scan.** It answers `pending` with an empty page; folding that
+  in dropped the cursor and hid the continue button. The page and its cursor now
+  stay.
+- **The cursor survives a refreshed listing.** The indexer replaces its file list in
+  the background, so a bare index could resume at the wrong file and skip one. The
+  reply carries `nextFile` and the request sends it back as `startFile`.
+- **Coverage counts a file once.** A page re-reads the file the cursor points at, so
+  summing the per-page `files` could report *Scanned 12 / 11*. Pages now add
+  `covered`, the positions they advanced past, and the "results truncated" line
+  clears once a continuation reaches the end.
+- **A file that holds more hits than one page keeps says so.** The 50-match
+  per-file limit was silent, so a complete-looking scan could omit the rest of a
+  file. `fileCapped` is reported and the panel notes it.
+- **A failed scan no longer claims a negative result.** When the request itself
+  failed the empty state said "no matching text" under the error; it now says the
+  scan did not finish, and a failed continuation shows its error only for the query
+  that asked.
+- **A capped file listing no longer prints the cap as the workspace size.** The
+  strip reports what was read as soon as the listing is known to be truncated, not
+  only after the walk reaches the cap, and it stays up even when a page itself
+  finished — a capped listing is never "the whole workspace".
+- **A clip on a single line is reported.** The per-file limit looked only at the
+  lines below the one it stopped on, so a minified file with every hit on one
+  physical line showed 50 rows, no notice, and a finished page. It now checks the
+  rest of that line too.
+- **A list that changed under the scan is never called complete.** Resuming by file
+  name kept the scan inside the old list, but a file inserted *above* the cursor was
+  behind every position the cursor knew and was never read — yet the pages added up
+  to `totalFiles`, the strip disappeared and the panel implied a complete answer.
+  The host now hashes the file list it scans (`listingId`), the request sends the one
+  it last read, and a page from a different list answers `listingMoved`: the strip
+  says the list changed and offers **Scan again** (a fresh scan from zero) instead of
+  a cursor that means nothing against another list. The file-name anchor still keeps
+  a continuation inside the list it started from, so the worst case is a re-read the
+  panel deduplicates, never an unread gap.
+- **A full page is not the end of the results.** Reading a continuation merged the
+  running "results truncated" state, so the panel kept claiming a cut-off list (and
+  printing a total that was fully on screen) after the scan had covered everything.
+  The notice now describes the page it came from.
+- **A failure leaves with the query that caused it.** A successful scan now clears
+  the status line instead of leaving the previous error under fresh rows.
+
+### Changed
+
+- **The scan reads source files first.** Candidates are ordered source extensions,
+  then documents and the rest, both in listing order, so a budget that runs out
+  still spent itself on code. The order is deterministic, and the cursor names the
+  file it stopped at, so it survives a listing that grew or shrank.
+- **`/index/text` accepts `start`, `startFile` and `budgetMs`** (clamped to 1–60 s,
+  default 8 s) and returns `totalFiles`, `covered`, `next`, `nextFile`, `fileCapped`
+  and `budgetMs`; the panel merges continuations by `file:line:column`, so the file
+  the cursor re-reads is not listed twice.
+- The Text box's placeholder no longer quotes one project's log message as the
+  example.
+
 ## [1.2.0] — 2026-12-04
 
 ### Changed

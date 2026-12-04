@@ -362,6 +362,30 @@ function text(node) {
   return list.map((child) => text(child)).join(' ')
 }
 
+/** Wait real time, then let the panel re-render: debounces and replies are timers. */
+async function pause(ms) {
+  await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Settle the panel until `predicate` holds, or give up after `timeoutMs`.
+ *
+ * The text checks used to sleep a fixed 420 ms against a 320 ms debounce plus a
+ * stubbed round-trip. That margin collapsed under load — four of six `npm test`
+ * runs saw a text check fail and pass again on the next run — so wait for the
+ * state, not for a stopwatch.
+ */
+async function until(panel, predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  let node = await panel.settle()
+  while (!predicate(node)) {
+    if (Date.now() >= deadline) return node
+    await pause(40)
+    node = await panel.settle()
+  }
+  return node
+}
+
 /** Fire one synthetic keydown at every page-level listener (the double Shift). */
 function dispatchKey(init) {
   const event = {
@@ -959,6 +983,573 @@ try {
   textError = String(cause && cause.message ? cause.message : cause)
 }
 check('the Text view searches file contents and opens a hit on its line', textError === '', `${textError} | text=${textText.slice(-300)} | calls=${JSON.stringify(textCalls.map((call) => call.body))}`)
+
+// Coverage: a scan that stopped early must say so, and continue from its own
+// cursor instead of letting "no hits" mean "the workspace has no such text".
+let coverageError = ''
+let coverageText = ''
+let coverageMore = ''
+const textReplyBefore = replies['/index/text']
+try {
+  const firstPageReply = { state: 'ready', root: 'D:/repo', query: 'CAP', regex: false, caseSensitive: false, matches: [], total: 0, files: 12, totalFiles: 100, matchedFiles: 0, skippedBinary: 0, capped: true, partial: true, truncatedFiles: false, next: 12, budgetMs: 8000, ms: 8001 }
+  const restReply = {
+    state: 'ready', root: 'D:/repo', query: 'CAP', regex: false, caseSensitive: false,
+    // The host re-reads the file it was cut off in, so the same hit arrives twice.
+    matches: [
+      { file: 'src/main/java/demo/Late.java', line: 7, column: 3, text: 'String late = "CAP";' },
+      { file: 'src/main/java/demo/Late.java', line: 7, column: 3, text: 'String late = "CAP";' },
+    ],
+    total: 2, files: 1, totalFiles: 100, matchedFiles: 1, skippedBinary: 0, capped: false, partial: false, truncatedFiles: false, next: null, budgetMs: 20000, ms: 5,
+  }
+  replies['/index/text'] = (call) => (call.body !== null && call.body.start === 12 ? restReply : firstPageReply)
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) coverageError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) coverageError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'CAP' } })
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 420))
+      view = await panel.settle()
+      coverageText = text(view)
+      if (!coverageText.includes('t:textCoverageCount') || !coverageText.includes('t:textMore')) coverageError = 'the coverage strip did not render'
+      else if (!coverageText.includes('t:textNotFoundPartial')) coverageError = 'a partial scan looked like a complete answer'
+      else if (coverageText.includes('t:textNoResults')) coverageError = 'a partial scan still said there is no matching text'
+      else {
+        const more = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore')
+        if (more === undefined) coverageError = 'the coverage strip has no continue button'
+        else {
+          more.props.onClick()
+          await panel.settle()
+          await new Promise((resolve) => setTimeout(resolve, 420))
+          view = await panel.settle()
+          coverageMore = text(view)
+          const asked = record.requests.filter((call) => call.path === '/index/text').pop()
+          if (asked === undefined || asked.body === null || asked.body.start !== 12 || asked.body.budgetMs !== 20000) {
+            coverageError = `the continuation did not carry the cursor: ${JSON.stringify(asked && asked.body)}`
+          } else if (!coverageMore.includes('Late.java')) coverageError = 'the continuation rows are missing'
+          else if (nodes(view).filter((candidate) => candidate.props?.title === 'src/main/java/demo/Late.java:7:3').length !== 1) coverageError = 'the merged page showed the same hit twice'
+          else if (nodes(view).some((candidate) => candidate.props?.['data-idea-text-coverage'] === '1')) coverageError = 'the strip stayed after the workspace was fully read'
+        }
+      }
+    }
+  }
+} catch (cause) {
+  coverageError = String(cause && cause.message ? cause.message : cause)
+}
+check('a partial Text scan shows its coverage and continues from the cursor', coverageError === '', `${coverageError} | first=${coverageText.slice(-260)} | more=${coverageMore.slice(-260)}`)
+
+// A failed continuation keeps the rows already on screen, and a complete scan
+// shows no strip at all.
+let textFailureError = ''
+let textFailureText = ''
+try {
+  replies['/index/text'] = (call) => {
+    if (call.body !== null && call.body.start === 5) throw new Error('boom-500')
+    return { state: 'ready', root: 'D:/repo', query: 'CAP', regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Kept.java', line: 2, column: 1, text: 'CAP kept' }], total: 1, files: 4, totalFiles: 40, matchedFiles: 1, skippedBinary: 0, capped: false, partial: true, truncatedFiles: false, next: 5, budgetMs: 8000, ms: 900 }
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textFailureError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textFailureError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'CAP' } })
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 420))
+      view = await panel.settle()
+      const more = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore')
+      if (more === undefined) textFailureError = 'the coverage strip has no continue button'
+      else {
+        more.props.onClick()
+        await panel.settle()
+        await new Promise((resolve) => setTimeout(resolve, 420))
+        view = await panel.settle()
+        textFailureText = text(view)
+        if (!textFailureText.includes('boom-500')) textFailureError = 'the failure was not reported'
+        else if (!textFailureText.includes('Kept.java')) textFailureError = 'the failure wiped the rows already on screen'
+        else if (!textFailureText.includes('t:textMore')) textFailureError = 'the strip did not come back after the failure'
+      }
+    }
+  }
+} catch (cause) {
+  textFailureError = String(cause && cause.message ? cause.message : cause)
+}
+check('a failed continuation keeps the rows and reports the failure', textFailureError === '', `${textFailureError} | text=${textFailureText.slice(-260)}`)
+
+// A scan that fails before producing any page must not be reported as a
+// negative result: the empty state would claim the text is not in the project
+// when nothing was read.
+let textFatalError = ''
+let textFatalText = ''
+try {
+  replies['/index/text'] = () => { throw new Error('scan-500') }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textFatalError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textFatalError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'GONE' } })
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 420))
+      view = await panel.settle()
+      textFatalText = text(view)
+      if (!textFatalText.includes('scan-500')) textFatalError = 'the failure was not reported'
+      else if (textFatalText.includes('t:textNoResults')) textFatalError = 'a failed scan claimed there was no matching text'
+      else if (!textFatalText.includes('t:textFailed')) textFatalError = 'the empty state did not say the scan failed'
+    }
+  }
+} catch (cause) {
+  textFatalError = String(cause && cause.message ? cause.message : cause)
+}
+check('a failed scan does not claim a negative result', textFatalError === '', `${textFatalError} | text=${textFatalText.slice(-260)}`)
+
+let textDoneError = ''
+let textDoneText = ''
+try {
+  replies['/index/text'] = { state: 'ready', root: 'D:/repo', query: 'zzqx', regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Only.java', line: 1, column: 1, text: 'zzqx' }], total: 1, files: 3, totalFiles: 3, matchedFiles: 1, skippedBinary: 0, capped: false, partial: false, truncatedFiles: false, next: null, budgetMs: 8000, ms: 40 }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textDoneError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textDoneError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'zzqx' } })
+      await panel.settle()
+      view = await until(panel, (node) => text(node).includes('Only.java'))
+      textDoneText = text(view)
+      if (!textDoneText.includes('Only.java')) textDoneError = 'the hit was not rendered'
+      else if (nodes(view).some((candidate) => candidate.props?.['data-idea-text-coverage'] === '1')) textDoneError = 'a complete scan still showed the coverage strip'
+    }
+  }
+} catch (cause) {
+  textDoneError = String(cause && cause.message ? cause.message : cause)
+}
+check('a complete Text scan shows no coverage strip', textDoneError === '', `${textDoneError} | text=${textDoneText.slice(-260)}`)
+
+// A listing that hit its own 400,000-file cap has no real total: the strip must
+// report what was read without inventing "N / N", and offer no dead button.
+let textCapError = ''
+let textCapText = ''
+try {
+  // `partial: false` on purpose: only `truncatedFiles` can make this page capped, so
+  // dropping the flag (here or in the route) has to be visible.
+  replies['/index/text'] = { state: 'ready', root: 'D:/repo', query: 'zzqx', regex: false, caseSensitive: false, matches: [], total: 0, files: 20000, totalFiles: 20000, matchedFiles: 0, skippedBinary: 0, capped: false, partial: false, truncatedFiles: true, next: null, budgetMs: 8000, ms: 8000 }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textCapError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textCapError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'zzqx' } })
+      await panel.settle()
+      view = await until(panel, (node) => text(node).includes('t:textCoverageCapped'))
+      textCapText = text(view)
+      if (!textCapText.includes('t:textCoverageCapped')) textCapError = 'a capped listing did not say so'
+      else if (textCapText.includes('t:textCoverageCount')) textCapError = 'a capped listing still reported a total it does not know'
+      else if (nodes(view).some((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore')) textCapError = 'a capped listing offered a continue button that can send nothing'
+    }
+  }
+} catch (cause) {
+  textCapError = String(cause && cause.message ? cause.message : cause)
+}
+check('a capped listing reports what it read, without a dead button', textCapError === '', `${textCapError} | text=${textCapText.slice(-260)}`)
+
+// The two clipping notices are all that stop a page of rows from reading as "every
+// hit in the project": a result list cut at the 300-match cap, and a single file
+// that had more hits than one page keeps. Both branches rendered with no test
+// naming them, so deleting either left the suite green.
+let textClipError = ''
+let textClipText = ''
+try {
+  replies['/index/text'] = (request) => {
+    const body = request.body ?? {}
+    if (body.query === 'CAPPEDLIST') {
+      return { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Cap.java', line: 1, column: 1, text: 'CAPPEDLIST hit' }], total: 50, files: 9, covered: 9, totalFiles: 9, matchedFiles: 1, skippedBinary: 0, capped: true, fileCapped: 0, partial: true, truncatedFiles: false, next: null, budgetMs: 8000, ms: 400 }
+    }
+    return { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Many.java', line: 1, column: 1, text: 'MANYHITS hit' }], total: 50, files: 9, covered: 9, totalFiles: 9, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 2, partial: true, truncatedFiles: false, next: null, budgetMs: 8000, ms: 400 }
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textClipError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    let input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textClipError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'CAPPEDLIST' } })
+      await panel.settle()
+      view = await until(panel, (node) => text(node).includes('t:textCapped'))
+      if (!text(view).includes('t:textCapped')) textClipError = 'a clipped result list did not say so'
+      else {
+        input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+        input.props.onChange({ target: { value: 'MANYHITS' } })
+        await panel.settle()
+        view = await until(panel, (node) => text(node).includes('t:textFileCapped'))
+        textClipText = text(view)
+        if (!textClipText.includes('t:textFileCapped')) textClipError = 'a file clipped at its cap did not say so'
+        else if (textClipText.includes('t:textCapped')) textClipError = 'the page reported the wrong clip'
+      }
+    }
+  }
+} catch (cause) {
+  textClipError = String(cause && cause.message ? cause.message : cause)
+}
+check('both clipping notices reach the panel', textClipError === '', `${textClipError} | text=${textClipText.slice(-260)}`)
+
+// A failure has to leave with the query that caused it: the status bar showing the
+// old scan's error under a page that just succeeded reads as "still broken".
+let textStaleError = ''
+let textStaleText = ''
+try {
+  let failing = true
+  replies['/index/text'] = (request) => {
+    if (failing) throw new Error('scan-500')
+    return { state: 'ready', root: 'D:/repo', query: (request.body ?? {}).query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Recovered.java', line: 1, column: 1, text: 'recovered hit' }], total: 1, files: 3, covered: 3, totalFiles: 3, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: false, truncatedFiles: false, next: null, nextFile: null, budgetMs: 8000, ms: 30 }
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textStaleError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    let input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textStaleError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'boom' } })
+      await panel.settle()
+      view = await until(panel, (node) => text(node).includes('scan-500'))
+      if (!text(view).includes('scan-500')) textStaleError = 'the failure was never reported, so this check proves nothing'
+      else {
+        failing = false
+        input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+        input.props.onChange({ target: { value: 'recovered' } })
+        await panel.settle()
+        view = await until(panel, (node) => text(node).includes('Recovered.java'))
+        textStaleText = text(view)
+        if (!textStaleText.includes('Recovered.java')) textStaleError = 'the retry did not render its hit'
+        else if (textStaleText.includes('scan-500')) textStaleError = 'the failed scan still owns the status bar'
+      }
+    }
+  }
+} catch (cause) {
+  textStaleError = String(cause && cause.message ? cause.message : cause)
+}
+check('a successful scan clears the failure before it', textStaleError === '', `${textStaleError} | text=${textStaleText.slice(-260)}`)
+
+// A continuation is answered for the query that asked, not for whatever is on
+// screen when it lands: refining the query mid-scan must not append the previous
+// query's rows, and the cursor must travel with the file it points at.
+let textBindError = ''
+let textBindText = ''
+let textBindBody = null
+try {
+  replies['/index/text'] = async (call) => {
+    const body = call.body ?? {}
+    if (body.start === undefined) {
+      const old = body.query === 'OLD'
+      return old
+        ? { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Old.java', line: 1, column: 1, text: 'OLD hit' }], total: 1, files: 7, covered: 6, totalFiles: 40, matchedFiles: 1, skippedBinary: 0, capped: true, fileCapped: 0, partial: true, truncatedFiles: false, next: 6, nextFile: 'src/main/java/demo/Bulk7.java', budgetMs: 8000, ms: 900 }
+        : { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/New.java', line: 1, column: 1, text: 'NEW hit' }], total: 1, files: 11, covered: 11, totalFiles: 11, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: false, truncatedFiles: false, next: null, nextFile: null, budgetMs: 8000, ms: 30 }
+    }
+    textBindBody = body
+    // Slower than a debounce: the new query's page lands first, so a merge that
+    // ignores the generation would show up after it.
+    await new Promise((resolve) => setTimeout(resolve, 900))
+    return { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Late.java', line: 3, column: 1, text: 'OLD late hit' }], total: 1, files: 5, covered: 5, totalFiles: 40, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: false, truncatedFiles: false, next: null, nextFile: null, budgetMs: 20000, ms: 1200 }
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textBindError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textBindError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'OLD' } })
+      await panel.settle()
+      view = await until(panel, (node) => nodes(node).some((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore'))
+      const more = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore')
+      if (more === undefined) textBindError = 'the coverage strip has no continue button'
+      else {
+        more.props.onClick()
+        await panel.settle()
+        if (textBindBody === null || textBindBody.startFile !== 'src/main/java/demo/Bulk7.java') {
+          textBindError = `the continuation did not carry its cursor file: ${JSON.stringify(textBindBody)}`
+        }
+        // Refine the query while the continuation is still on the wire.
+        input.props.onChange({ target: { value: 'NEW' } })
+        await panel.settle()
+        // Wait for the refined page, then leave the stale answer time to land: the
+        // stub resolves at 900 ms, so an early assertion would prove nothing.
+        view = await until(panel, (node) => text(node).includes('New.java'))
+        await pause(1100)
+        view = await panel.settle()
+        textBindText = text(view)
+        if (textBindText.includes('Late.java')) textBindError = 'the stale continuation was merged'
+        else if (!textBindText.includes('New.java')) textBindError = 'the refined query lost its own page'
+        else if (textBindText.includes('OLD hit')) textBindError = 'the previous query kept its rows'
+      }
+    }
+  }
+} catch (cause) {
+  textBindError = String(cause && cause.message ? cause.message : cause)
+}
+check('a continuation cannot land on another query page', textBindError === '', `${textBindError} | text=${textBindText.slice(-260)}`)
+
+// The same rule for the failure path: an error from the query that asked must not
+// appear under the query that replaced it.
+let textBindFailError = ''
+let textBindFailText = ''
+try {
+  replies['/index/text'] = async (call) => {
+    const body = call.body ?? {}
+    if (body.start === undefined) {
+      return body.query === 'OLD'
+        ? { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Old.java', line: 1, column: 1, text: 'OLD hit' }], total: 1, files: 6, covered: 6, totalFiles: 40, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: true, truncatedFiles: false, next: 6, nextFile: 'src/main/java/demo/Bulk7.java', budgetMs: 8000, ms: 800 }
+        : { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/New.java', line: 1, column: 1, text: 'NEW hit' }], total: 1, files: 11, covered: 11, totalFiles: 11, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: false, truncatedFiles: false, next: null, nextFile: null, budgetMs: 8000, ms: 30 }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 900))
+    throw new Error('stale-boom')
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textBindFailError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textBindFailError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'OLD' } })
+      await panel.settle()
+      view = await until(panel, (node) => nodes(node).some((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore'))
+      const more = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore')
+      if (more === undefined) textBindFailError = 'the coverage strip has no continue button'
+      else {
+        more.props.onClick()
+        await panel.settle()
+        input.props.onChange({ target: { value: 'NEW' } })
+        await panel.settle()
+        view = await until(panel, (node) => text(node).includes('New.java'))
+        await pause(1100)
+        view = await panel.settle()
+        textBindFailText = text(view)
+        if (textBindFailText.includes('stale-boom')) textBindFailError = 'the stale failure was shown under the new query'
+        else if (!textBindFailText.includes('New.java')) textBindFailError = 'the refined query lost its page'
+      }
+    }
+  }
+} catch (cause) {
+  textBindFailError = String(cause && cause.message ? cause.message : cause)
+}
+check('a failed continuation reports under its own query', textBindFailError === '', `${textBindFailError} | text=${textBindFailText.slice(-260)}`)
+
+// Coverage adds the positions each page covered. The host re-reads the cursor
+// file, so counting `files` per page would push the total past `totalFiles`.
+// The pages below add up to `totalFiles` the way the host does (`covered` sums to
+// the whole list on a terminal page), and the page that finishes it reports that
+// the listing moved: the union of two listings is never "the workspace".
+let textMoreCountError = ''
+let textMoreCount = ''
+try {
+  replies['/index/text'] = async (call) => {
+    const body = call.body ?? {}
+    const listingId = 4242
+    const base = { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, listingId, matchedFiles: 1, skippedBinary: 0, fileCapped: 0, budgetMs: 8000, ms: 900 }
+    if (body.start === undefined) {
+      return { ...base, matches: [{ file: 'src/main/java/demo/A.java', line: 1, column: 1, text: 'CAP a' }], total: 1, files: 7, covered: 6, totalFiles: 11, capped: true, partial: true, truncatedFiles: false, next: 6, nextFile: 'src/main/java/demo/Bulk7.java' }
+    }
+    if (body.start === 6) {
+      // `files` is one more than `covered`: this page stopped on the match cap, so
+      // it opened the cursor file again. Adding `files` would double-count it.
+      return { ...base, matches: [{ file: 'src/main/java/demo/C.java', line: 1, column: 1, text: 'CAP c' }], total: 2, files: 4, covered: 3, totalFiles: 11, capped: false, partial: true, truncatedFiles: false, next: 9, nextFile: 'src/main/java/demo/Bulk10.java' }
+    }
+    // Terminal page: `covered` reaches the end of the list, and the listing it read
+    // is not the one page 1 read.
+    return { ...base, listingId: 9999, listingMoved: true, matches: [], total: 2, files: 2, covered: 2, totalFiles: 11, capped: false, partial: false, truncatedFiles: false, next: null, nextFile: null }
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textMoreCountError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textMoreCountError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'CAP' } })
+      await panel.settle()
+      const readCount = (node) => {
+        const strip = nodes(node).find((candidate) => candidate.props?.['data-idea-text-coverage'] === '1')
+        return strip === undefined ? 'no strip' : String(nodes(strip).find((n) => n.props?.['data-idea-text-count'] !== undefined)?.props['data-idea-text-count'])
+      }
+      // 7 files read on page 1; page 2 visits 3 more but re-opens one, so the
+      // count has to grow by `covered` (3), not by `files` (4).
+      view = await until(panel, (node) => readCount(node) === '7')
+      const counts = [readCount(view)]
+      for (const expected of ['9', '11']) {
+        const more = nodes(await panel.settle()).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore')
+        if (more === undefined) {
+          counts.push('no button')
+          break
+        }
+        more.props.onClick()
+        await panel.settle()
+        view = await until(panel, (node) => readCount(node) === expected)
+        counts.push(readCount(view))
+      }
+      textMoreCount = counts.join(' → ')
+      textMoreCountError = counts.join(',') === '7,9,11' ? '' : `coverage read ${textMoreCount}, expected 7 → 9 → 11`
+      // Page 1 hit the match cap; the terminal page reached the end, so the "this
+      // page is full" line no longer describes what is on screen.
+      if (textMoreCountError === '' && text(view).includes('t:textCapped')) textMoreCountError = 'the first page still called the finished list truncated'
+      else if (textMoreCountError === '' && !text(view).includes('t:textCoverageMoved')) textMoreCountError = 'the moved listing did not keep the strip'
+      else if (textMoreCountError === '' && !text(view).includes('t:textRescan')) textMoreCountError = 'the moved listing offered no fresh scan'
+    }
+  }
+} catch (cause) {
+  textMoreCountError = String(cause && cause.message ? cause.message : cause)
+}
+check('coverage adds up once per file across pages', textMoreCountError === '', textMoreCountError)
+
+// The rescan the moved strip offers: a fresh scan from zero, replacing the page
+// instead of continuing a cursor that points into a listing nobody has any more.
+let textRescanError = ''
+let textRescanBody = null
+let textRescanBodies = []
+let textRescanText = ''
+try {
+  let first = true
+  replies['/index/text'] = async (call) => {
+    const body = call.body ?? {}
+    textRescanBodies.push(body)
+    if (first) {
+      first = false
+      return { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, listingId: 111, matches: [{ file: 'src/main/java/demo/Keep.java', line: 1, column: 1, text: 'MOVED keep' }], total: 1, files: 6, covered: 6, totalFiles: 12, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: true, truncatedFiles: false, next: 6, nextFile: 'src/main/java/demo/Bulk7.java', budgetMs: 8000, ms: 800 }
+    }
+    if (body.start !== undefined) {
+      textRescanBody = body
+      return { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, listingId: 222, listingMoved: true, matches: [], total: 1, files: 6, covered: 6, totalFiles: 13, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: false, truncatedFiles: false, next: null, nextFile: null, budgetMs: 20000, ms: 700 }
+    }
+    // The fresh scan: no cursor, and the result list replaces the old one.
+    return { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, listingId: 222, matches: [{ file: 'src/main/java/demo/Fresh.java', line: 2, column: 1, text: 'MOVED fresh' }], total: 1, files: 13, covered: 13, totalFiles: 13, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: false, truncatedFiles: false, next: null, nextFile: null, budgetMs: 8000, ms: 600 }
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textRescanError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textRescanError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'MOVED' } })
+      await panel.settle()
+      view = await until(panel, (node) => nodes(node).some((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore'))
+      const more = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore')
+      if (more === undefined) textRescanError = 'the coverage strip has no continue button'
+      else {
+        more.props.onClick()
+        await panel.settle()
+        view = await until(panel, (node) => text(node).includes('t:textRescan'))
+        if (textRescanBody === null || textRescanBody.startFile !== 'src/main/java/demo/Bulk7.java') {
+          textRescanError = `the continuation did not carry its cursor file: ${JSON.stringify(textRescanBody)}`
+        }
+        const rescan = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textRescan')
+        if (rescan === undefined) textRescanError = 'the moved listing offered no fresh scan'
+        else {
+          rescan.props.onClick()
+          await panel.settle()
+          view = await until(panel, (node) => text(node).includes('Fresh.java'))
+          textRescanText = text(view)
+          if (!textRescanText.includes('Fresh.java')) textRescanError = 'the fresh scan never rendered'
+          else if (textRescanText.includes('Keep.java')) textRescanError = 'the fresh scan kept the old rows'
+          else if (textRescanText.includes('t:textCoverageMoved')) textRescanError = 'the fresh scan still said the listing moved'
+          // The fresh scan must start from zero: no cursor, and the request must
+          // not carry the id of the listing the moved page came from.
+          const fresh = textRescanBodies[textRescanBodies.length - 1] ?? {}
+          if (textRescanBodies.length < 3) textRescanError = 'the rescan never reached the host'
+          else if (fresh.start !== undefined) textRescanError = `the fresh scan continued a cursor (${JSON.stringify(fresh.start)})`
+          else if (fresh.listing !== undefined) textRescanError = `the fresh scan carried a stale listing (${JSON.stringify(fresh.listing)})`
+        }
+      }
+    }
+  }
+} catch (cause) {
+  textRescanError = String(cause && cause.message ? cause.message : cause)
+}
+check('the moved strip starts the scan over', textRescanError === '', `${textRescanError} | text=${textRescanText.slice(-260)}`)
+
+// A continuation that lands while the listing is being rebuilt answers
+// `pending` with an empty page: folding it in would drop the cursor and claim
+// the scan finished.
+let textPendingMoreError = ''
+let textPendingMoreText = ''
+try {
+  replies['/index/text'] = async (call) => {
+    const body = call.body ?? {}
+    if (body.start === undefined) {
+      return { state: 'ready', root: 'D:/repo', query: body.query, regex: false, caseSensitive: false, matches: [{ file: 'src/main/java/demo/Keep.java', line: 1, column: 1, text: 'CAP keep' }], total: 1, files: 3, covered: 3, totalFiles: 30, matchedFiles: 1, skippedBinary: 0, capped: false, fileCapped: 0, partial: true, truncatedFiles: false, next: 3, nextFile: 'src/main/java/demo/Next.java', budgetMs: 8000, ms: 500 }
+    }
+    return { state: 'building', pending: true, root: 'D:/repo', query: body.query, matches: [], total: 0, files: 0, covered: 0, totalFiles: 0, matchedFiles: 0, skippedBinary: 0, capped: false, fileCapped: 0, partial: false, truncatedFiles: false, next: null, nextFile: null, budgetMs: 20000, ms: 2 }
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:textTab')
+  if (segment === undefined) textPendingMoreError = 'no Text segment'
+  else {
+    segment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:textPlaceholder')
+    if (input === undefined) textPendingMoreError = 'the Text view did not render its box'
+    else {
+      input.props.onChange({ target: { value: 'CAP' } })
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 420))
+      view = await panel.settle()
+      const more = nodes(view).find((candidate) => candidate.type === 'button' && text(candidate) === 't:textMore')
+      if (more === undefined) textPendingMoreError = 'the coverage strip has no continue button'
+      else {
+        more.props.onClick()
+        await panel.settle()
+        await new Promise((resolve) => setTimeout(resolve, 260))
+        view = await panel.settle()
+        textPendingMoreText = text(view)
+        if (!textPendingMoreText.includes('Keep.java')) textPendingMoreError = 'the pending page wiped the rows'
+        else if (!textPendingMoreText.includes('t:textMore')) textPendingMoreError = 'the pending page hid the continue button'
+        else {
+          // ...and the cursor it would continue from is still the same one.
+          const strip = nodes(view).find((candidate) => candidate.props?.['data-idea-text-coverage'] === '1')
+          const count = strip === undefined ? 'no strip' : String(nodes(strip).find((n) => n.props?.['data-idea-text-count'] !== undefined)?.props['data-idea-text-count'])
+          if (count !== '3') textPendingMoreError = `the pending page moved the cursor (${count})`
+        }
+      }
+    }
+  }
+} catch (cause) {
+  textPendingMoreError = String(cause && cause.message ? cause.message : cause)
+}
+check('a pending continuation keeps the page and its cursor', textPendingMoreError === '', `${textPendingMoreError} | text=${textPendingMoreText.slice(-260)}`)
+replies['/index/text'] = textReplyBefore
 
 // A cold workspace: the host answers /index/files and /index/text with `pending`
 // while it walks the tree, so the view must ask again instead of showing "no

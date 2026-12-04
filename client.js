@@ -56,6 +56,12 @@ window.__ModuleLoader__.load({
      * a user typing a sentence should not launch a scan per keystroke.
      */
     const TEXT_DEBOUNCE_MS = 320
+    /**
+     * Budget for one "scan the rest" request. Longer than the default 8 s because
+     * the user asked for it by clicking, but still short enough that the host
+     * answers while the panel shows its spinner.
+     */
+    const TEXT_MORE_BUDGET_MS = 20000
     /** Set in `apply`; the panel body has no `ctx` of its own to open tabs with. */
     let hostContext = null
     /** Last seeded view/root, so a new tab opens on the same workspace. */
@@ -117,6 +123,61 @@ window.__ModuleLoader__.load({
       searchMemory.results = []
       searchMemory.total = 0
       searchMemory.otherKinds = 0
+    }
+
+    /**
+     * Fold a "scan the rest" reply into the page already on screen.
+     *
+     * The host scans a workspace in budget-sized pieces, so a big project is
+     * covered by several replies. Each piece is a *continuation*, not a new
+     * answer: the rows are appended, a hit that both pieces report (the cursor
+     * points at the file whose matches were cut off) is kept once, and the scan
+     * counters add up so the coverage line keeps telling the truth.
+     *
+     * @param {any} current - the reply the panel is showing.
+     * @param {any} incoming - the reply to fold in.
+     * @param {number} cursor - the index the continuation started at.
+     * @returns {any}
+     */
+    function mergeTextReply(current, incoming, cursor) {
+      if (current === null || current === undefined) return incoming
+      if (incoming === null || incoming === undefined) return current
+      // A cold listing answers `pending` with an empty page while the walk it
+      // started is still running. Folding that in would wipe `next` and `partial`
+      // and pass an unscanned workspace off as a finished one.
+      if (incoming.pending === true) return current
+      const seen = new Set()
+      const matches = []
+      for (const match of [...(current.matches ?? []), ...(incoming.matches ?? [])]) {
+        const key = `${match.file}:${match.line}:${match.column}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        matches.push(match)
+      }
+      const matchedFiles = new Set(matches.map((match) => match.file)).size
+      // `covered` advances the cursor, so summing it never counts a file twice.
+      // The cursor index is how much the pages before this one had covered. A
+      // listing that refreshed between the pages can move that position past the
+      // new total, which must not be printed as "11 / 10".
+      const covered = (Number(cursor) || 0) + (Number(incoming.covered ?? incoming.files) || 0)
+      const totalFiles = Number(incoming.totalFiles) || 0
+      return {
+        ...incoming,
+        matches,
+        total: matches.length,
+        files: totalFiles > 0 ? Math.min(totalFiles, covered) : covered,
+        fileCapped: (Number(current.fileCapped) || 0) + (Number(incoming.fileCapped) || 0),
+        matchedFiles,
+        // A page that hit the 300-match cap stopped mid-file, so "more matches are
+        // in the files already read" is a fact about *this* page; after a page that
+        // reached the end there is nothing more and the line would be stale.
+        capped: incoming.capped === true && incoming.next !== null && incoming.next !== undefined,
+        // Sticky: once the listing moved under the scan, no later page can make the
+        // union complete, so the reply keeps saying so until a fresh scan replaces
+        // it (the rescan button does exactly that).
+        listingMoved: current.listingMoved === true || incoming.listingMoved === true,
+        listingId: Number(incoming.listingId) || Number(current.listingId) || 0,
+      }
     }
 
     /**
@@ -1197,6 +1258,17 @@ window.__ModuleLoader__.load({
         flex: '1 1 auto',
         minWidth: '0',
       },
+      /**
+       * The coverage strip above the text results: how much of the workspace was
+       * read, and the button that reads the rest. It stays visible while rows are
+       * shown, because "these are all the hits" is exactly the wrong impression to
+       * leave when only part of the tree was scanned.
+       */
+      textCoverage: {
+        display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap',
+        padding: '4px 10px 6px', fontSize: '11px', color: LABEL_2,
+        borderBottom: `1px solid ${BORDER}`,
+      },
       pager: {
         display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto',
         padding: '4px 10px 6px', borderTop: `1px solid ${BORDER}`,
@@ -1550,6 +1622,20 @@ window.__ModuleLoader__.load({
       const [textPreview, setTextPreview] = React.useState(null)
       const [textPreviewBusy, setTextPreviewBusy] = React.useState(false)
       const [textBusy, setTextBusy] = React.useState(false)
+      /** A "scan the rest" request is in flight; the button shows it. */
+      const [textMore, setTextMore] = React.useState(false)
+      /** Bumped to scan the same query again from the start (listing moved). */
+      const [textRestart, setTextRestart] = React.useState(0)
+      /**
+       * Which search the page on screen belongs to, and which search is current.
+       *
+       * `textReply` outlives the query that produced it (a new query does not
+       * clear the rows while the debounce runs), so a continuation must prove it
+       * still belongs to what is on screen before it appends anything: a reply
+       * merged into another query's list would show rows the panel never asked
+       * for, and could scan the new query from the old cursor.
+       */
+      const textRun = React.useRef({ generation: 0, replyGeneration: -1, more: false })
 
       // Git state.
       const [repo, setRepo] = React.useState(null)
@@ -2095,6 +2181,11 @@ window.__ModuleLoader__.load({
       // "Find in path" reads file contents, so it runs only while the view is
       // open, and with a longer debounce: each query is a bounded workspace scan.
       React.useEffect(() => {
+        // Every re-run is a new search: bump the generation first, so a reply from
+        // the previous one (a scan still on the wire) can tell it is stale.
+        const generation = textRun.current.generation + 1
+        textRun.current.generation = generation
+        textRun.current.replyGeneration = -1
         if (view !== 'text') return undefined
         const needle = textQuery
         if (needle.trim() === '') {
@@ -2106,12 +2197,20 @@ window.__ModuleLoader__.load({
         let poll
         // Keeps the scan spinner up across the re-polls of a cold listing.
         let waiting = false
+        // Busy from the keystroke, not from the moment the debounce fires: the strip
+        // on screen still belongs to the previous query, and its button would send
+        // that query's cursor.
+        setTextBusy(true)
         const run = () => {
           setTextBusy(true)
           post('/index/text', { root, sessionId, query: needle, caseSensitive: textCase, regex: textRegex })
             .then((data) => {
               if (!alive) return
               waiting = data.pending === true
+              if (!waiting) textRun.current.replyGeneration = generation
+              // The scan that just answered worked, so a failure left over from an
+              // earlier query would sit in the status bar next to the new rows.
+              setError('')
               setTextReply(data)
               setTextActive(0)
               // Cold root: the host starts the workspace walk and answers `pending`
@@ -2121,6 +2220,7 @@ window.__ModuleLoader__.load({
             .catch((cause) => {
               waiting = false
               if (!alive) return
+              textRun.current.replyGeneration = -1
               setTextReply(null)
               setError(String(cause.message || cause))
             })
@@ -2133,7 +2233,7 @@ window.__ModuleLoader__.load({
           clearTimeout(poll)
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [view, textQuery, textCase, textRegex, root, sessionId, nonce])
+      }, [view, textQuery, textCase, textRegex, root, sessionId, nonce, textRestart])
 
       /** Matches grouped by file, in the order the host reported them. */
       const textGroups = React.useMemo(() => {
@@ -2286,6 +2386,74 @@ window.__ModuleLoader__.load({
         rememberRecent({ file: match.file, line: match.line, name: splitPath(match.file).name })
         const token = rememberFile(payload)
         right.openTab(FILE_KIND, { params: { ...payload, token } })
+      }
+
+      /**
+       * Scan the rest of the workspace.
+       *
+       * The host reads the file list in budget-sized pieces; the reply that
+       * stopped early carries the cursor it stopped at, so continuing is one more
+       * request and one merge — the boundary file is re-read but deduped, and
+       * nothing already on screen is thrown away.
+       *
+       * Bound to the search it continues: while the request is on the wire the
+       * user can refine or clear the query, and the answer then belongs to a page
+       * that is no longer on screen. The generation check drops it instead of
+       * appending one query's rows under another query's heading.
+       */
+      function searchMoreText() {
+        const data = textReply
+        const run = textRun.current
+        if (data === null || run.more) return
+        if (run.replyGeneration !== run.generation) return
+        const cursor = data.next
+        if (cursor === null || cursor === undefined) return
+        const generation = run.generation
+        run.more = true
+        setTextMore(true)
+        post('/index/text', {
+          root,
+          sessionId,
+          query: textQuery,
+          caseSensitive: textCase,
+          regex: textRegex,
+          start: cursor,
+          // The path survives a refreshed listing where a bare index would not.
+          startFile: data.nextFile ?? undefined,
+          // Which listing the page on screen read: if the indexer replaced the
+          // list in between, the host says so and the panel stops claiming it read
+          // the workspace instead of quietly leaving files unread.
+          listing: data.listingId ?? undefined,
+          budgetMs: TEXT_MORE_BUDGET_MS,
+        })
+          .then((next) => {
+            if (textRun.current.generation !== generation) return
+            setError('')
+            setTextReply((current) => mergeTextReply(current, next, cursor))
+          })
+          .catch((cause) => {
+            // The failure belongs to the page that asked, like the answer: a
+            // banner under a query that never ran it would be a lie.
+            if (textRun.current.generation !== generation) return
+            setError(String(cause.message || cause))
+          })
+          .finally(() => {
+            run.more = false
+            setTextMore(false)
+          })
+      }
+
+      /**
+       * Start the scan over, after the host reported that the file list moved under
+       * it. Clearing the page and re-running the effect is the honest answer: the
+       * positions the old cursor knew mean nothing against the new list.
+       */
+      function restartText() {
+        const run = textRun.current
+        if (run.more || textBusy) return
+        setTextReply(null)
+        setTextBusy(true)
+        setTextRestart((current) => current + 1)
       }
 
       function onTextKey(event) {
@@ -2933,12 +3101,61 @@ window.__ModuleLoader__.load({
       const textNotice = () => {
         if (textReply === null) return null
         if (textReply.capped === true) {
-          return h('div', { style: styles.hint }, fill(t('textCapped'), { total: textReply.total ?? 0 }))
+          // No total in this line: the number on screen is the merged list, and a
+          // continuation legitimately grows it past the per-page cap.
+          return h('div', { style: styles.hint }, t('textCapped'))
+        }
+        if ((Number(textReply.fileCapped) || 0) > 0) {
+          // A file with more hits than one page keeps is still on screen with what
+          // it has; saying so keeps "the list is complete" honest.
+          return h('div', { style: styles.hint }, fill(t('textFileCapped'), { files: textReply.fileCapped }))
         }
         if (textReply.partial === true) {
           return h('div', { style: styles.hint }, fill(t('textPartial'), { files: textReply.files ?? 0 }))
         }
         return null
+      }
+
+      /**
+       * How much of the workspace the scan actually read, and a way to read the
+       * rest. Without this the panel answered "no matching text" for a request
+       * that never looked at 70 % of a monorepo's files.
+       */
+      const textScanState = () => {
+        const data = textReply
+        if (data === null) return null
+        const scanned = Number(data.files) || 0
+        const total = Number(data.totalFiles) || scanned
+        const more = data.next !== null && data.next !== undefined
+        // The host refreshed its file list between two pages, so a file added above
+        // the cursor is behind every position the cursor knows: the union of the
+        // pages is not the workspace, and saying "finished" here is the very lie
+        // this change exists to remove. Only a fresh scan can close it.
+        const moved = data.listingMoved === true
+        // A listing that hit its own cap is not "the whole workspace" either, so it
+        // keeps the strip even when this page itself finished.
+        const cappedListing = data.truncatedFiles === true
+        if (!more && !moved && !cappedListing) return null
+        // A listing that hit its own cap has no real total either: "N / 400 000"
+        // would claim the workspace ends at the cap, so report what was read only.
+        // Disabled while a page is in flight or a fresh scan is running: the cursor
+        // on screen may already belong to the previous query.
+        const waiting = textMore || textBusy
+        const label = moved
+          ? fill(t('textCoverageMoved'), { files: scanned })
+          : cappedListing
+            ? fill(t('textCoverageCapped'), { files: scanned })
+            : fill(t('textCoverageCount'), { files: scanned, total })
+        return h('div', { style: styles.textCoverage, 'data-idea-text-coverage': '1' },
+          h('span', { 'data-idea-text-count': String(scanned) }, label),
+          h('button', {
+            type: 'button',
+            style: { ...styles.kindChip, opacity: waiting ? '0.6' : '1' },
+            disabled: waiting,
+            title: more ? t('textMore') : t('textRescan'),
+            onClick: more ? searchMoreText : restartText,
+          }, textMore ? t('textMoreBusy') : more ? t('textMore') : t('textRescan')),
+        )
       }
 
       const textEmpty = textQuery.trim() === ''
@@ -2947,14 +3164,25 @@ window.__ModuleLoader__.load({
             h('span', { style: styles.centeredTitle }, t('textEmptyTitle')),
             h('span', { style: styles.centeredText }, t('textHint')),
           )
-        : h('div', { style: styles.hint }, textBusy ? t('textSearching') : t('textNoResults'))
+        : h('div', { style: styles.hint },
+            textBusy
+              ? t('textSearching')
+              : textReply === null
+                // No answer at all: the scan failed (the footer carries the error),
+                // so the empty state must not report a negative result it never got.
+                ? (error !== '' ? t('textFailed') : t('textNoResults'))
+                : textReply.partial === true || textReply.listingMoved === true || (textReply.next !== null && textReply.next !== undefined)
+                  ? t('textNotFoundPartial')
+                  : t('textNoResults'),
+            textScanState(),
+          )
 
       const buildTextView = () => h(React.Fragment, null,
         h('div', { style: styles.splitRow },
           h('div', { style: styles.resultsCol },
             textFlat.length === 0
               ? textEmpty
-              : h('div', { style: styles.scroll, className: SCROLL_CLASS }, h('div', { style: styles.list }, textNotice(), ...textRows)),
+              : h('div', { style: styles.scroll, className: SCROLL_CLASS }, h('div', { style: styles.list }, textScanState(), textNotice(), ...textRows)),
           ),
           h('div', { style: styles.previewCol },
             PreviewPane({ t, preview: textPreview, busy: textPreviewBusy, onOpen: () => { openTextMatch(textFlat[textActive]) } }),
@@ -4201,16 +4429,25 @@ window.__ModuleLoader__.load({
               recentBusy: '正在读取最近记录…',
               commandRecent: '最近打开的文件',
               textTab: '文本',
-              textPlaceholder: '在工程所有文件里搜内容，如 未获取到平台应用对象',
+              textPlaceholder: '在工程所有文件里搜内容，如 订单不存在',
               textHint: '按文件内容匹配（每次查询都会读文件，Ctrl+Shift+F 随时回到这里）；支持正则与大小写开关',
               textEmptyTitle: '在文件内容里检索',
               textSearching: '正在扫描工程文件…',
               textNoResults: '没有匹配的文本',
+              textNotFoundPartial: '已扫描的部分里没有匹配，但还有文件没扫到',
+              textCoverageCount: '已扫描 {files} / {total} 个文件',
+              textCoverageCapped: '已扫描 {files} 个文件；文件列表已达上限，可能还有文件没被扫描',
+              textCoverageMoved: '已扫描 {files} 个文件；扫描期间文件清单有变化，可能有文件没扫到',
+              textRescan: '重新扫描',
+              textMore: '继续扫描剩余文件',
+              textMoreBusy: '正在扫描…',
               textCase: '区分大小写',
               textRegex: '正则',
               textSummary: '{total} 处匹配 · 扫描 {files} 个文件 · {ms} ms',
-              textCapped: '结果已截断：只显示前 {total} 处匹配，缩小关键词可获得更精确的结果',
+              textCapped: '本页已装满匹配（继续扫描能看到更多），缩小关键词可获得更精确的结果',
               textPartial: '扫描范围已截断（已扫描 {files} 个文件），结果可能不完整',
+              textFileCapped: '{files} 个文件的匹配数超过单文件上限，每个文件只显示前 50 处',
+              textFailed: '这次扫描没有完成（原因见下方状态栏），不能据此断言工程里没有这段文本',
               commandText: '在工程中查找文本',
               searchEverywhere: '随处搜索',
               everywherePlaceholder: '类、文件、最近打开的文件（双击 Shift 打开）',
@@ -4355,11 +4592,20 @@ window.__ModuleLoader__.load({
               textEmptyTitle: 'Find in path',
               textSearching: 'Scanning workspace files…',
               textNoResults: 'No matching text',
+              textNotFoundPartial: 'Nothing in the part scanned so far, but some files were not read',
+              textCoverageCount: 'Scanned {files} / {total} files',
+              textCoverageCapped: 'Scanned {files} files; the file listing hit its cap, so more may exist',
+              textCoverageMoved: 'Scanned {files} files; the file list changed during the scan, so some files may be missing',
+              textRescan: 'Scan again',
+              textMore: 'Scan the rest of the workspace',
+              textMoreBusy: 'Scanning…',
               textCase: 'Match case',
               textRegex: 'Regex',
               textSummary: '{total} matches · {files} files scanned · {ms} ms',
-              textCapped: 'Results truncated: showing the first {total} matches — narrow the query for a precise answer',
+              textCapped: 'This page is full of matches (continue the scan to see more) — narrow the query for a precise answer',
               textPartial: 'Scan truncated ({files} files scanned), so results may be incomplete',
+              textFileCapped: '{files} files have more hits than one page keeps; each shows its first 50',
+              textFailed: 'This scan did not finish (the status line has the reason), so nothing can be said about the project',
               commandText: 'Find text in the project',
               searchEverywhere: 'Search everywhere',
               everywherePlaceholder: 'Classes, files and recent files (double Shift)',

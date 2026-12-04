@@ -13,9 +13,9 @@ folded in.
 
 ## 1. The complaint, reproduced
 
-Corpus: the largest root the plugin has cached — a Java monorepo
-(`D:\JAVA项目\20230407hotfix-backup\DF.PolyAPI`), 40,472 `.java` files in 14,386
-directories, 46,365 declarations, 26.52 MiB cache (27,812,587 B, exactly 600 B/entry).
+Corpus: the largest root the plugin has cached — a Java monorepo checked out under
+a local workspace folder, 40,472 `.java` files in 14,386 directories, 46,365
+declarations, 26.52 MiB cache (27,812,587 B, exactly 600 B/entry).
 
 | What the user does | Wall clock |
 |---|---|
