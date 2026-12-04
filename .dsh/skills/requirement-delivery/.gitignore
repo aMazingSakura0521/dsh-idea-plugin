@@ -1,0 +1,8 @@
+# 需求交付留痕：产物不入库（每个需求一个目录，含内部路径与判断）
+runs/*
+!runs/README.md
+
+# 编辑器与系统噪声
+.DS_Store
+Thumbs.db
+*.tmp
