@@ -17,7 +17,7 @@ through `connection.requestRejection` and fails closed when the service is absen
 | `/git/status` · `/git/modules` · `/git/log` · `/git/diff` | read-only Git explorer |
 | `/index/status` · `/index/start` | index lifecycle and cold-start trigger |
 | `/index/search` | class/interface/enum/annotation search, scored, paged |
-| `/index/files` | path search over the walked tree, paged |
+| `/index/files` | path search over the walked tree, paged; `paths: true` switches to tree mode and answers `paths` (the whole match set, sorted, capped at `FILE_TREE_MAX = 5000`), `pathsTruncated`, `treeLimit` and `modules` (`modulesOf`: one entry per directory holding `pom.xml`/`build.gradle`/`build.gradle.kts`), with `results: []` — one page cannot be cut into a tree without cutting a directory in half |
 | `/index/preview` · `/index/file` | fenced file reads for the preview pane and the file tab |
 | `/index/hierarchy` | supertypes, transitive subtypes, unresolved parents |
 | `/index/text` | content scan of the workspace (`lib/text.js`), `IDEA_BAD_QUERY`/`IDEA_BAD_PATTERN`; takes `start`/`startFile`/`budgetMs` (clamped 1–60 s) and returns `totalFiles`, `covered`, `next`, `nextFile`, `budgetMs` so a scan too big for one budget continues instead of lying. `startFile` is the cursor that survives a refreshed listing (the indexer replaces its list in the background); `covered` is the positions a page advanced past, so page counts add up without re-counting the boundary file; `fileCapped` says a file held more hits than one page keeps; `truncatedFiles` (the listing itself was capped, so there is no honest total) is forwarded from `indexer.paths` and keeps the coverage strip up even after a page finishes. `listingId`/`listing` (hash of the file list, from `indexer.paths`) + the reply's `listingMoved` are the completeness contract: a page read against a *different* list can be appended to, but never added up into "read everything" — a file inserted above the cursor is behind every position the cursor knows, so the panel offers a fresh scan instead of a total |
@@ -42,7 +42,8 @@ through `connection.requestRejection` and fails closed when the service is absen
 - **Any change to the entry shape or extraction semantics bumps `CACHE_VERSION`.**
   A stale cache that lacks a field fails silently in the UI.
 - Caps are deliberate: 400,000 files, 1 MiB / 4000 lines per read, 500 hierarchy
-  subtypes, 16 depth levels, 60 recent files per root, 50 roots.
+  subtypes, 16 depth levels, 60 recent files per root, 50 roots, 5,000 paths per
+  tree reply (`FILE_TREE_MAX`, ~600 kB; 20,000 measured 2.4 MB per keystroke).
 - `fs.watch` is recursive on Windows/macOS; Linux polls. One long-lived watcher,
   never two.
 - **A query must never walk the tree** (`docs/PERFORMANCE.md` §7 P0). `search()` and

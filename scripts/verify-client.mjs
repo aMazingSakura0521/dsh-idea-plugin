@@ -350,6 +350,16 @@ function button(node, label) {
   return nodes(node).find((candidate) => candidate.type === 'button' && text(candidate).includes(label))
 }
 
+/**
+ * True when a Files-tree row for `path` is rendered. Rows carry the full path
+ * as their `title`, so this ignores the preview pane — which also prints the
+ * active file's name and made a text-based assertion flaky.
+ */
+function hasFileRow(node, path) {
+  return nodes(node).some((candidate) => candidate.type === 'button'
+    && typeof candidate.props.title === 'string' && candidate.props.title === path)
+}
+
 /** Text content of a rendered subtree. */
 function text(node) {
   if (node === null || node === undefined || typeof node === 'boolean') return ''
@@ -860,6 +870,298 @@ try {
   filesError = String(cause && cause.message ? cause.message : cause)
 }
 check('the Files view searches by path with paging', filesError === '', filesError || filesText.slice(-160))
+
+// The Files view offers the same three shapes as the change list — flat, a
+// directory tree, one tree per module — and in tree mode it asks the host for
+// the whole match set (a page boundary would cut a directory in half), folds
+// folders, and expands or collapses everything without another request.
+let filesTreeError = ''
+let filesTreeText = ''
+const listFilesReply = replies['/index/files']
+try {
+  replies['/index/files'] = async (request) => {
+    if (request.body !== null && request.body.paths === true) {
+      return {
+        state: 'ready',
+        root: 'D:/repo',
+        query: String(request.body.query ?? ''),
+        total: 5,
+        offset: 0,
+        limit: 20000,
+        truncated: false,
+        pending: false,
+        ms: 3,
+        listMs: 0,
+        results: [],
+        paths: [
+          'demo-a/src/main/java/demo/Hello.java',
+          'demo-a/src/main/java/demo/Deep.java',
+          'demo-b/src/Other.java',
+          'demo-b/tools/HelloTool.java',
+          'docs/HelloGuide.md',
+        ],
+        pathsTruncated: false,
+        treeLimit: 5000,
+        modules: [{ dir: 'demo-a', name: 'demo-a' }, { dir: 'demo-b', name: 'demo-b' }],
+      }
+    }
+    return listFilesReply
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const filesSegment = button(panel.node, 't:filesTab')
+  if (filesSegment === undefined) filesTreeError = 'no Files segment'
+  else {
+    filesSegment.props.onClick()
+    let view = await panel.settle()
+    const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:filePlaceholder')
+    if (input === undefined) throw new Error('no file search input')
+    input.props.onChange({ target: { value: 'Hello' } })
+    await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    view = await panel.settle()
+    const control = button(view, 't:groupBy')
+    if (control === undefined) throw new Error('no group-by control in the Files view')
+    // List mode is the old contract: asking for the whole path set there would
+    // ship a tree payload for a list the user is paging through.
+    const listCall = record.requests.filter((call) => call.path === '/index/files').pop()
+    if (listCall === undefined || listCall.body === null || listCall.body.paths !== undefined) {
+      throw new Error(`list mode asked for the tree: ${JSON.stringify(listCall && listCall.body)}`)
+    }
+    control.props.onClick(fakeEvent())
+    view = await panel.settle()
+    const option = button(view, 't:viewModule')
+    if (option === undefined) throw new Error('no module option')
+    option.props.onClick()
+    view = await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    view = await panel.settle()
+    filesTreeText = text(view)
+    const treeCall = record.requests.filter((call) => call.path === '/index/files').pop()
+    if (treeCall === undefined || treeCall.body === null || treeCall.body.paths !== true) {
+      throw new Error(`tree mode did not ask for the whole set: ${JSON.stringify(treeCall && treeCall.body)}`)
+    }
+    if (!filesTreeText.includes('demo-a') || !filesTreeText.includes('demo-b')) throw new Error('module headers missing')
+    if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('the tree did not start open')
+    if (filesTreeText.includes('t:prevPage')) throw new Error('the pager is still drawn in tree mode')
+    const folder = nodes(view).find((candidate) => candidate.type === 'button'
+      && candidate.props && typeof candidate.props.title === 'string' && candidate.props.title.includes('main/java/demo'))
+    if (folder === undefined) throw new Error('the middle packages were not compacted into one row')
+    folder.props.onClick()
+    view = await panel.settle()
+    if (hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('folding a folder left its files open')
+    folder.props.onClick()
+    view = await panel.settle()
+    if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('unfolding a folder did not bring its files back')
+    const collapse = button(view, 't:collapseAll')
+    if (collapse === undefined) throw new Error('no collapse-all control in the Files view')
+    collapse.props.onClick()
+    view = await panel.settle()
+    if (hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java') || hasFileRow(view, 'demo-b/src/Other.java')) throw new Error('collapse all left files open')
+    const expand = button(view, 't:expandAll')
+    if (expand === undefined) throw new Error('no expand-all control in the Files view')
+    expand.props.onClick()
+    view = await panel.settle()
+    filesTreeText = text(view)
+    if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java') || !hasFileRow(view, 'demo-b/src/Other.java')) throw new Error('expand all did not bring the files back')
+    if (!hasFileRow(view, 'docs/HelloGuide.md')) throw new Error('a file outside every module was dropped')
+    // Directory mode is a different grouping, not the same tree under another
+    // caption: it draws one tree and no module header rows at all.
+    button(view, 't:groupBy').props.onClick()
+    view = await panel.settle()
+    const dirOption = button(view, 't:viewDir')
+    if (dirOption === undefined) throw new Error('no directory option')
+    dirOption.props.onClick()
+    view = await panel.settle()
+    await new Promise((resolve) => setTimeout(resolve, 320))
+    view = await panel.settle()
+    const dirCall = record.requests.filter((call) => call.path === '/index/files').pop()
+    if (dirCall === undefined || dirCall.body === null || dirCall.body.paths !== true) {
+      throw new Error(`directory mode did not ask for the set: ${JSON.stringify(dirCall && dirCall.body)}`)
+    }
+    const dirText = text(view)
+    if (dirText.includes('t:repoRoot')) throw new Error('directory mode still draws module headers')
+    if (!dirText.includes('main/java/demo')) throw new Error('directory mode lost the compacted row')
+    if (!dirText.includes('HelloGuide.md')) throw new Error('directory mode dropped a root file')
+  }
+} catch (cause) {
+  filesTreeError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  replies['/index/files'] = listFilesReply
+}
+check(
+  'the Files view groups by module and directory with expand and collapse all',
+  filesTreeError === '',
+  filesTreeError || filesTreeText.slice(-240),
+)
+
+// An empty box in tree mode used to ask the host for the whole workspace — up to
+// the 20 000-path cap — and draw it as one tree. IDEA shows its hint instead.
+let treeEmptyError = ''
+let treeEmptyText = ''
+try {
+  replies['/index/files'] = async ({ body }) => (body !== null && body.paths === true
+    ? { state: 'ready', root: 'D:/repo', query: '', results: [], paths: ['demo-a/src/Only.java'], total: 1, pathsTruncated: false, treeLimit: 5000, modules: [], ms: 1 }
+    : listFilesReply)
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:filesTab')
+  if (segment === undefined) throw new Error('no Files segment')
+  segment.props.onClick()
+  let view = await panel.settle()
+  const before = record.requests.filter((call) => call.path === '/index/files').length
+  button(view, 't:groupBy').props.onClick()
+  view = await panel.settle()
+  const option = button(view, 't:viewModule')
+  if (option === undefined) throw new Error('no module option')
+  option.props.onClick()
+  view = await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  view = await panel.settle()
+  const after = record.requests.filter((call) => call.path === '/index/files').length
+  treeEmptyText = text(view)
+  if (after !== before) throw new Error(`an empty box still asked for the workspace (${before} -> ${after})`)
+  if (treeEmptyText.includes('Only.java')) throw new Error('the whole workspace was drawn under an empty box')
+  if (!treeEmptyText.includes('t:emptyFileTitle')) throw new Error('the empty-query hint disappeared')
+} catch (cause) {
+  treeEmptyError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  replies['/index/files'] = listFilesReply
+}
+check('a tree with an empty box draws no rows and asks for nothing', treeEmptyError === '', `${treeEmptyError} | text=${treeEmptyText.slice(-240)}`)
+
+// A tree that hit the 20 000-path cap must say so, and it must distinguish "the
+// query is too broad" from "the file listing itself is capped" — the latter has
+// rows === total, where "the first N of N" reads as a contradiction.
+let treeCappedError = ''
+let treeCappedText = ''
+try {
+  let payload = { state: 'ready', root: 'D:/repo', query: 'Hello', results: [], paths: ['a/A.java', 'b/B.java'], total: 25000, pathsTruncated: true, treeLimit: 5000, modules: [], ms: 1 }
+  replies['/index/files'] = async ({ body }) => (body !== null && body.paths === true ? payload : listFilesReply)
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:filesTab')
+  if (segment === undefined) throw new Error('no Files segment')
+  segment.props.onClick()
+  let view = await panel.settle()
+  const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:filePlaceholder')
+  if (input === undefined) throw new Error('no file search input')
+  input.props.onChange({ target: { value: 'Hello' } })
+  await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  button(view, 't:groupBy').props.onClick()
+  view = await panel.settle()
+  button(view, 't:viewDir').props.onClick()
+  view = await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  treeCappedText = text(view)
+  if (!treeCappedText.includes('t:filesTreeCapped')) throw new Error('a clipped tree did not say it was clipped')
+  payload = { ...payload, total: 2 }
+  const again = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:filePlaceholder')
+  again.props.onChange({ target: { value: 'Hell' } })
+  await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  treeCappedText = text(view)
+  if (!treeCappedText.includes('t:filesTreeListingCapped')) throw new Error('a capped file listing blamed the query')
+} catch (cause) {
+  treeCappedError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  replies['/index/files'] = listFilesReply
+}
+check('a clipped tree says what is missing, and the listing cap is not blamed on the query', treeCappedError === '', `${treeCappedError} | text=${treeCappedText.slice(-240)}`)
+
+// Folded directories are workspace-relative paths, and two workspaces can share
+// one, so a root switch must not carry the folds across: a directory the user
+// folded elsewhere would open hidden.
+let foldRootError = ''
+let foldRootText = ''
+try {
+  replies['/index/files'] = async ({ body }) => ({
+    state: 'ready',
+    root: body !== null && typeof body.root === 'string' && body.root !== '' ? body.root : 'D:/repo',
+    query: 'Hello',
+    results: [],
+    paths: ['demo-a/src/main/java/demo/Deep.java', 'demo-a/src/main/java/demo/Hello.java'],
+    total: 2,
+    pathsTruncated: false,
+    treeLimit: 5000,
+    modules: [{ dir: 'demo-a', name: 'demo-a' }],
+    ms: 1,
+  })
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:filesTab')
+  if (segment === undefined) throw new Error('no Files segment')
+  segment.props.onClick()
+  let view = await panel.settle()
+  const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:filePlaceholder')
+  if (input === undefined) throw new Error('no file search input')
+  input.props.onChange({ target: { value: 'Hello' } })
+  await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  button(view, 't:groupBy').props.onClick()
+  view = await panel.settle()
+  button(view, 't:viewModule').props.onClick()
+  view = await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  const folder = nodes(view).find((candidate) => candidate.type === 'button'
+    && candidate.props && typeof candidate.props.title === 'string' && candidate.props.title.includes('main/java/demo'))
+  if (folder === undefined) throw new Error('the middle packages were not compacted into one row')
+  folder.props.onClick()
+  view = await panel.settle()
+  if (hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('folding a folder left its files open')
+  button(view, 't:gitTab').props.onClick()
+  view = await panel.settle()
+  const rootInput = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props['aria-label'] === 't:repoPath')
+  if (rootInput === undefined) throw new Error('no root input in the Git view')
+  rootInput.props.onChange({ target: { value: 'D:/other' } })
+  await panel.settle()
+  button(view, 't:filesTab').props.onClick()
+  view = await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  view = await panel.settle()
+  foldRootText = text(view)
+  if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('a fold from another workspace still hides this one')
+} catch (cause) {
+  foldRootError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  replies['/index/files'] = listFilesReply
+}
+check('switching workspace drops the folds of the old one', foldRootError === '', `${foldRootError} | text=${foldRootText.slice(-240)}`)
+
+// A host older than 1.3 answers a tree request with a page and no `paths`. That
+// must fall back to the list — an empty tree with a non-zero total would read as
+// "no files".
+let oldHostError = ''
+let oldHostText = ''
+try {
+  replies['/index/files'] = async ({ body }) => (body !== null && body.paths === true
+    ? { state: 'ready', root: 'D:/repo', query: 'Hello', results: [{ file: 'src/Hello.java', score: 1 }], total: 1, truncated: false, pending: false, ms: 1 }
+    : listFilesReply)
+  const panel = await mount(panelBody.Component, panelProps)
+  button(panel.node, 't:filesTab').props.onClick()
+  let view = await panel.settle()
+  const input = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:filePlaceholder')
+  input.props.onChange({ target: { value: 'Hello' } })
+  await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  button(view, 't:groupBy').props.onClick()
+  view = await panel.settle()
+  button(view, 't:viewModule').props.onClick()
+  view = await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  oldHostText = text(view)
+  if (!oldHostText.includes('Hello.java')) throw new Error('a page from an old host was thrown away')
+  if (!oldHostText.includes('t:groupBy: t:viewList')) throw new Error('the view did not fall back to the list')
+} catch (cause) {
+  oldHostError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  replies['/index/files'] = listFilesReply
+}
+check('a host without tree support falls back to the list', oldHostError === '', `${oldHostError} | text=${oldHostText.slice(-240)}`)
 
 // Recent files (Ctrl+E): the segment asks the host for its list, and the rows
 // render with the same shape as the other views.

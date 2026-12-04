@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-12-04
+
+### Added
+
+- **The Files view works like a project tree.** A **Group: List / Directory /
+  Module** button switches between the flat, paged list and a tree; **Directory**
+  folds matches into their directories (a chain holding one child directory is
+  compacted into one row, `main/java/demo`, like IDEA's compact middle packages),
+  **Module** puts one header per build module (`pom.xml`, `build.gradle`,
+  `build.gradle.kts`) with its own tree and keeps files outside every module in a
+  group of their own, and **Expand all** / **Collapse all** fold or unfold the
+  whole view in one click. The tree draws the whole match set rather than one
+  page, so a directory is never cut in half.
+- `POST /index/files` accepts `paths: true` and answers `paths`, `pathsTruncated`,
+  `treeLimit` and `modules` (`lib/indexer.js` `modulesOf`), with `results: []`.
+  A tree clipped by the 5 000-path cap says so in the reply and in the panel
+  instead of pretending the view is complete.
+- `docs/TEXT-INDEX.md`: the plan for making content search both fast and exact
+  (trigram inverted index, acceptance numbers, phases T1–T5) — a proposal, with
+  no code changed yet.
+
+### Changed
+
+- The Files view remembers its group mode and its folded directories
+  (`panelMemory.fileMode` / `fileCollapsed`), so returning to the panel finds the
+  view the way it was left.
+
 ## [1.2.2] — 2026-12-04
 
 ### Fixed

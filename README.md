@@ -311,6 +311,25 @@ Right-click a class result for **Show implementations**.
 The **Files** view searches every file in the project by name or path, with the
 same preview, tab opening, and paging.
 
+**Group: List / Directory / Module**, the button at the left of the toolbar,
+switches between a flat list and a tree, the way IDEA's project view does it:
+
+- **Directory** folds every match into the directories it lives in. A chain that
+  holds nothing but one child directory is compacted into a single row
+  (`main/java/demo`), so a deep tree starts readable. Each directory row shows
+  how many matches are under it; click it to fold or unfold.
+- **Module** puts one header row per build module — a directory holding
+  `pom.xml`, `build.gradle` or `build.gradle.kts` — with its own tree underneath.
+  Files outside every module are not dropped; they get their own group.
+- **Expand all** and **Collapse all** sit on the right of the toolbar in tree
+  mode.
+
+The tree shows the whole match set rather than one page (up to 5 000 paths); if
+a query is so broad that the cap clips the tree, the hint above the list says
+which rows are missing instead of pretending the view is complete. The group
+mode and the folded directories are remembered, so coming back to the panel
+finds the view the way you left it.
+
 ### Text
 
 The **Text** view (or **`Ctrl+Shift+F`**) searches **inside** files, the way
@@ -484,7 +503,9 @@ drop declarations. The numbers and the remaining phases are in
   file; TypeScript / Python / C# declaration indexing is future work.
 - **Text search reads files per query**, not from an index: one page is capped at
   300 matches and a time budget, a workspace bigger than that needs *Scan the rest*,
-  and a pattern cannot span a line boundary.
+  and a pattern cannot span a line boundary. [`docs/TEXT-INDEX.md`](docs/TEXT-INDEX.md)
+  is the plan for an inverted index that would make it both fast and exact; it is
+  not implemented.
 - The hierarchy is built from declared `extends`/`implements` clauses, so it knows
   the types your workspace contains. A supertype from a dependency is shown as
   "not found in the workspace", and method-level *find overrides* is not offered

@@ -925,8 +925,103 @@ check(
     && filePaths.json.results.some((row) => row.file.endsWith('.txt')),
   JSON.stringify(filePaths.json.results),
 )
+const noModules = await call(pageApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: pageRoot, query: 'Alpha' }, index: pageIndexer })
+check(
+  'a workspace without a build file is one module',
+  noModules.status === 200
+    && Array.isArray(noModules.json.modules)
+    && noModules.json.modules.length === 1
+    && noModules.json.modules[0].dir === '',
+  JSON.stringify(noModules.json.modules),
+)
 pageIndexer.forget(pageRoot)
 rmSync(pageRoot, { recursive: true, force: true, maxRetries: 5 })
+
+// ---- P6: the Files tree (module and directory grouping) --------------------
+// Tree mode asks for the match set instead of a page, because a page boundary
+// would cut a directory in half, and it names the Maven/Gradle modules so the
+// panel can group the way IDEA's project view does.
+console.log('files tree:')
+const treeRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-filetree-'))
+mkdirSync(join(treeRoot, 'orders', 'src', 'main', 'java', 'demo'), { recursive: true })
+mkdirSync(join(treeRoot, 'billing', 'src'), { recursive: true })
+writeFileSync(join(treeRoot, 'pom.xml'), '<project/>\n')
+writeFileSync(join(treeRoot, 'orders', 'pom.xml'), '<project/>\n')
+writeFileSync(join(treeRoot, 'billing', 'build.gradle'), 'plugins {}\n')
+writeFileSync(join(treeRoot, 'orders', 'src', 'main', 'java', 'demo', 'OrderService.java'), 'package demo;\n\npublic class OrderService {\n}\n')
+writeFileSync(join(treeRoot, 'billing', 'src', 'BillService.java'), 'package demo;\n\npublic class BillService {\n}\n')
+writeFileSync(join(treeRoot, 'README.md'), '# tree fixture\n')
+const treeIndexer = createIndexer({ cacheDirectory: join(tmpdir(), `dsh-idea-filetree-cache-${String(process.pid)}`) })
+const treeApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', treeIndexer)
+await treeIndexer.start(treeRoot)
+await waitForPaths(treeIndexer, treeRoot)
+const treeReply = await call(treeApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: treeRoot, query: 'Service', paths: true }, index: treeIndexer })
+check(
+  'tree mode answers with the match set instead of a page',
+  treeReply.status === 200
+    && Array.isArray(treeReply.json.paths)
+    && treeReply.json.paths.length === 2
+    && treeReply.json.results.length === 0
+    && treeReply.json.total === 2
+    && treeReply.json.pathsTruncated === false
+    && treeReply.json.treeLimit === 5000
+    && treeReply.json.paths.every((file) => file.endsWith('Service.java')),
+  JSON.stringify(treeReply.json),
+)
+check(
+  'the tree reply lists the paths in a stable order',
+  treeReply.status === 200
+    && treeReply.json.paths.every((file, at, all) => at === 0 || all[at - 1] <= file),
+  JSON.stringify(treeReply.json.paths),
+)
+check(
+  'the tree reply names the Maven and Gradle modules',
+  treeReply.status === 200
+    && treeReply.json.modules.map((module) => module.dir).join(',') === ',billing,orders'
+    && treeReply.json.modules.find((module) => module.dir === 'orders').name === 'orders'
+    && treeReply.json.modules.find((module) => module.dir === 'billing').name === 'billing',
+  JSON.stringify(treeReply.json.modules),
+)
+const treeCapped = await call(treeApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: treeRoot, query: 'Service', paths: true, limit: 1 }, index: treeIndexer })
+check(
+  'a capped tree says it was capped',
+  treeCapped.status === 200 && treeCapped.json.paths.length === 1 && treeCapped.json.pathsTruncated === true,
+  JSON.stringify(treeCapped.json),
+)
+const treeListed = await call(treeApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: treeRoot, query: 'Service' }, index: treeIndexer })
+check(
+  'a list-mode reply carries no path set',
+  treeListed.status === 200 && treeListed.json.paths === undefined && treeListed.json.results.length === 2,
+  JSON.stringify(treeListed.json),
+)
+// A listing walk that timed out leaves files out; the tree must not present the
+// remainder as the whole workspace. The injected `list` is the only way to reach
+// that state on a fixture that is complete. `skipped` stays 0 on purpose: the
+// timeout alone has to mark the reply, or losing a subtree would go unnoticed.
+const incompleteIndexer = createIndexer({
+  cacheDirectory: join(tmpdir(), `dsh-idea-filetree-incomplete-${String(process.pid)}`),
+  list: async () => ({ files: ['orders/src/main/java/demo/OrderService.java'], truncated: false, timedOut: true, skipped: 0, ms: 1 }),
+})
+const incompleteReply = await (async () => {
+  // The first listing asks in the background (`pending`), so wait for the
+  // injected walk to land before reading the tree.
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const probe = await incompleteIndexer.searchFiles(treeRoot, '')
+    if (probe.pending !== true) break
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  return call(treeApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: treeRoot, query: 'Service', paths: true }, index: incompleteIndexer })
+})()
+check(
+  'a tree from an incomplete walk says it is incomplete',
+  incompleteReply.status === 200
+    && incompleteReply.json.paths.length === 1
+    && incompleteReply.json.pathsTruncated === true,
+  JSON.stringify(incompleteReply.json),
+)
+incompleteIndexer.dispose()
+treeIndexer.forget(treeRoot)
+rmSync(treeRoot, { recursive: true, force: true, maxRetries: 5 })
 
 // ---- P2: inheritance and implementations -----------------------------------
 // `superTypeList` has to be read out of the parse tree, not off the property

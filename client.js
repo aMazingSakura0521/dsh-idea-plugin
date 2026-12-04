@@ -83,6 +83,13 @@ window.__ModuleLoader__.load({
       fileQuery: '',
       filePage: 0,
       filePageSize: DEFAULT_PAGE_SIZE,
+      /**
+       * `'list' | 'dir' | 'module'` — how the Files view groups, plus the folders
+       * the user folded shut. IDEA's project view remembers the shape, so this
+       * does: reopening a file and coming back should not re-expand every folder.
+       */
+      fileMode: 'list',
+      fileCollapsed: [],
       recentQuery: '',
       everywhereQuery: '',
       textQuery: '',
@@ -1596,6 +1603,18 @@ window.__ModuleLoader__.load({
       const [filePreview, setFilePreview] = React.useState(null)
       const [filePreviewBusy, setFilePreviewBusy] = React.useState(false)
       const [fileTruncated, setFileTruncated] = React.useState(false)
+      /** How the Files view groups: flat, by directory, or by module. */
+      const [fileMode, setFileMode] = React.useState(() => panelMemory.fileMode)
+      /** Folded folders of the Files tree, by `module|dir` state key. */
+      const [fileCollapsed, setFileCollapsed] = React.useState(() => new Set(panelMemory.fileCollapsed))
+      // Two workspaces can share a relative path (`src/main/java/demo`), so the
+      // folds belong to one root: when the host reports a different one, they are
+      // dropped rather than hiding a directory in the workspace now on screen.
+      const fileRootRef = React.useRef('')
+      /** Maven/Gradle roots, so the tree groups the way IDEA's project view does. */
+      const [fileModules, setFileModules] = React.useState([])
+      /** True when a broad query matched more paths than the tree may carry. */
+      const [filePathsTruncated, setFilePathsTruncated] = React.useState(false)
 
       // "Recent files" state. The host owns the order; this view only filters it.
       const [recent, setRecent] = React.useState([])
@@ -1673,12 +1692,14 @@ window.__ModuleLoader__.load({
         panelMemory.fileQuery = fileQuery
         panelMemory.filePage = filePage
         panelMemory.filePageSize = filePageSize
+        panelMemory.fileMode = fileMode
+        panelMemory.fileCollapsed = [...fileCollapsed]
         panelMemory.recentQuery = recentQuery
         panelMemory.everywhereQuery = everywhereQuery
         panelMemory.textQuery = textQuery
         panelMemory.textCase = textCase
         panelMemory.textRegex = textRegex
-      }, [view, query, kindFilter, page, pageSize, fileQuery, filePage, filePageSize, recentQuery, everywhereQuery, textQuery, textCase, textRegex])
+      }, [view, query, kindFilter, page, pageSize, fileQuery, filePage, filePageSize, fileMode, fileCollapsed, recentQuery, everywhereQuery, textQuery, textCase, textRegex])
 
       // Focus the picker's filter once it opens (not on every keystroke).
       React.useEffect(() => {
@@ -1927,6 +1948,17 @@ window.__ModuleLoader__.load({
       // exists, and it pages the same way the class search does.
       React.useEffect(() => {
         if (view !== 'files') return undefined
+        // An empty box in tree mode would draw the whole workspace — up to the
+        // 20 000-path cap — as one tree. IDEA shows its hint and waits for a
+        // query, and so does this: no request, no rows.
+        if (fileMode !== 'list' && fileQuery.trim() === '') {
+          setFileResults([])
+          setFileTotal(0)
+          setFileActive(-1)
+          setFilePathsTruncated(false)
+          setSearching(false)
+          return undefined
+        }
         let alive = true
         let timer
         // While the host reports `pending` the listing is still being walked, so
@@ -1935,18 +1967,35 @@ window.__ModuleLoader__.load({
         const run = async () => {
           setSearching(true)
           setError('')
+          // The tree draws every match at once — a page boundary would cut a
+          // directory in half — so it asks for the set (`paths`) instead of a
+          // page, and keeps the pager out of the way.
+          const tree = fileMode !== 'list'
           try {
             const data = await post('/index/files', {
               ...ask,
               query: fileQuery,
-              offset: filePage * filePageSize,
-              limit: filePageSize,
+              offset: tree ? 0 : filePage * filePageSize,
+              limit: tree ? undefined : filePageSize,
+              paths: tree ? true : undefined,
             })
             if (!alive) return
             waiting = data.pending === true
-            setFileResults(data.results ?? [])
+            const resolved = typeof data.root === 'string' ? data.root : ''
+            if (fileRootRef.current !== '' && resolved !== '' && resolved !== fileRootRef.current) setFileCollapsed(new Set())
+            fileRootRef.current = resolved
+            // A host older than 1.3 answers a tree request with a page and no
+            // `paths`. Drawing an empty tree with a non-zero total would look
+            // like "no files"; the list is the view that always worked.
+            const treePaths = tree && Array.isArray(data.paths) ? data.paths : null
+            if (tree && treePaths === null) setFileMode('list')
+            setFileResults(treePaths === null
+              ? (data.results ?? [])
+              : treePaths.map((file) => ({ file, score: 0 })))
             setFileTotal(data.total ?? 0)
             setFileTruncated(data.truncated === true)
+            setFileModules(Array.isArray(data.modules) ? data.modules : [])
+            setFilePathsTruncated(data.pathsTruncated === true)
             setFileActive(0)
             // The host answers `pending` on a cold root instead of walking inside
             // the request (that walk was 1.8–2.4 s), so ask again until the
@@ -1967,7 +2016,7 @@ window.__ModuleLoader__.load({
           clearTimeout(timer)
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [fileQuery, view, root, sessionId, nonce, filePage, filePageSize])
+      }, [fileQuery, view, root, sessionId, nonce, filePage, filePageSize, fileMode])
 
       React.useEffect(() => {
         if (view !== 'files') return undefined
@@ -2964,12 +3013,21 @@ window.__ModuleLoader__.load({
       )
 
       // ----- "Go to File" view -------------------------------------------
-      const fileResultRows = fileResults.map((hit, at) => {
+      // The Files view offers the three shapes IDEA's project view offers: a flat
+      // list, a directory tree, and one tree per Maven/Gradle module. In tree mode
+      // the host sends the whole match set instead of a page, because a page
+      // boundary would cut a directory in half; folders fold, and "expand all" /
+      // "collapse all" work on every node at once without asking the host again.
+      function fileRowAt(hit, at, depth) {
         const parts = splitPath(hit.file)
         return h('button', {
           key: hit.file,
           type: 'button',
-          style: { ...styles.row, ...(at === fileActive ? styles.rowActive : null) },
+          style: {
+            ...styles.row,
+            ...(at === fileActive ? styles.rowActive : null),
+            ...(depth > 0 ? { paddingLeft: 8 + depth * 12 } : null),
+          },
           onClick: () => { setFileActive(at) },
           onDoubleClick: () => { setFileActive(at); openFileHit(hit) },
           title: hit.file,
@@ -2986,7 +3044,135 @@ window.__ModuleLoader__.load({
             parts.dir === '' ? null : h('span', { style: styles.fileDir }, parts.dir),
           ),
         )
-      })
+      }
+
+      // Building 20 000 rows for a view nobody is looking at is pure cost, so
+      // the flat rows are only materialised while the Files view is on screen.
+      const fileResultRows = view === 'files' && fileMode === 'list'
+        ? fileResults.map((hit, at) => fileRowAt(hit, at, 0))
+        : []
+      /** Row index by path, so a tree leaf can highlight its own row. */
+      const fileIndexOf = new Map(fileResults.map((hit, at) => [hit.file, at]))
+
+      function toggleFileNode(key) {
+        setFileCollapsed((previous) => {
+          const next = new Set(previous)
+          if (next.has(key)) next.delete(key)
+          else next.add(key)
+          return next
+        })
+      }
+
+      /** The longest module directory that prefixes a path, `''` when none does. */
+      function fileModuleOf(path) {
+        let best = ''
+        for (const module of fileModules) {
+          if (module.dir === '' || module.dir.length <= best.length) continue
+          if (path === module.dir || path.startsWith(`${module.dir}/`)) best = module.dir
+        }
+        return best
+      }
+
+      function fileModuleName(dir) {
+        if (dir === '') return t('repoRoot')
+        const known = fileModules.find((module) => module.dir === dir)
+        return known === undefined || known.name === '' ? dir.slice(dir.lastIndexOf('/') + 1) : known.name
+      }
+
+      /** The trees this grouping needs: one per module, or one for the workspace. */
+      function fileTrees() {
+        const items = fileResults.map((hit) => ({ path: hit.file }))
+        if (fileMode === 'dir') {
+          return [{ key: '', label: '', module: false, count: items.length, tree: compactRoot(buildChangeTree(items)) }]
+        }
+        const byModule = new Map()
+        for (const item of items) {
+          const dir = fileModuleOf(item.path)
+          const bucket = byModule.get(dir)
+          if (bucket === undefined) byModule.set(dir, [item])
+          else bucket.push(item)
+        }
+        const dirs = [...byModule.keys()].sort((left, right) => (left === '' ? -1 : right === '' ? 1 : left.localeCompare(right)))
+        return dirs.map((dir) => ({
+          key: `m:${dir}`,
+          label: fileModuleName(dir),
+          module: true,
+          count: byModule.get(dir).length,
+          tree: compactRoot(buildChangeTree(byModule.get(dir))),
+        }))
+      }
+
+      function renderFileTree(node, depth, keyBase) {
+        const rows = []
+        for (const name of [...node.dirs.keys()].sort((left, right) => left.localeCompare(right))) {
+          const child = node.dirs.get(name)
+          const stateKey = keyBase === '' ? child.name : `${keyBase}|${child.name}`
+          const open = !fileCollapsed.has(stateKey)
+          rows.push(h('button', {
+            key: `f:${stateKey}`,
+            type: 'button',
+            style: { ...styles.dirRow, paddingLeft: 8 + depth * 12 },
+            onClick: () => { toggleFileNode(stateKey) },
+            title: child.name,
+            'aria-expanded': open,
+          },
+            h('span', { style: styles.chevron }, open ? '▾' : '▸'),
+            h('span', { style: { color: LABEL_3, display: 'inline-flex' } }, h(Icon, { name: 'folder', size: 12 })),
+            h('span', { style: styles.dirName }, child.name),
+            h('span', { style: styles.sectionCount }, String(countTree(child))),
+          ))
+          if (open) rows.push(...renderFileTree(child, depth + 1, stateKey))
+        }
+        for (const item of node.files) {
+          const at = fileIndexOf.get(item.path)
+          if (at !== undefined) rows.push(fileRowAt(fileResults[at], at, depth))
+        }
+        return rows
+      }
+
+      function collapseFileAll() {
+        const keys = []
+        for (const entry of fileTrees()) {
+          if (entry.module) keys.push(entry.key)
+          collectTreeKeys(entry.tree, entry.module ? entry.key : '', keys)
+        }
+        setFileCollapsed(new Set(keys))
+      }
+
+      const fileModeMenu = (event) => {
+        open(event, [
+          menuItem(`${fileMode === 'list' ? '● ' : '   '}${t('viewList')}`, () => { setFileMode('list') }),
+          menuItem(`${fileMode === 'dir' ? '● ' : '   '}${t('viewDir')}`, () => { setFileMode('dir') }),
+          menuItem(`${fileMode === 'module' ? '● ' : '   '}${t('viewModule')}`, () => { setFileMode('module') }),
+        ])
+      }
+
+      const fileModeLabel = fileMode === 'dir' ? t('viewDir') : fileMode === 'module' ? t('viewModule') : t('viewList')
+
+      function fileTreeRows() {
+        const rows = []
+        for (const entry of fileTrees()) {
+          if (entry.module) {
+            const open = !fileCollapsed.has(entry.key)
+            rows.push(h('button', {
+              key: entry.key,
+              type: 'button',
+              style: { ...styles.moduleRow },
+              onClick: () => { toggleFileNode(entry.key) },
+              title: entry.label,
+              'aria-expanded': open,
+            },
+              h('span', { style: styles.chevron }, open ? '▾' : '▸'),
+              h('span', { style: styles.moduleName }, entry.label),
+              h('span', { style: styles.sectionCount }, String(entry.count)),
+            ))
+            if (open) rows.push(...renderFileTree(entry.tree, 1, entry.key))
+          } else {
+            rows.push(...renderFileTree(entry.tree, 0, ''))
+          }
+        }
+        return rows
+      }
 
       const filesEmpty = fileQuery.trim() === ''
         ? h('div', { style: styles.centered },
@@ -3004,17 +3190,43 @@ window.__ModuleLoader__.load({
               h('span', { style: { marginLeft: 4 } }, t('filesTruncatedHint')),
             )
           : null,
+        h('div', { style: styles.toolRow },
+          h('button', { type: 'button', style: styles.toolButton, onClick: fileModeMenu, title: t('groupBy') },
+            `${t('groupBy')}: ${fileModeLabel} ▾`),
+          h('span', { style: { flex: '1 1 auto' } }),
+          fileMode === 'list'
+            ? null
+            : h(React.Fragment, null,
+                h('button', { type: 'button', style: styles.toolButton, onClick: () => { setFileCollapsed(new Set()) }, title: t('expandAll') }, t('expandAll')),
+                h('button', { type: 'button', style: styles.toolButton, onClick: collapseFileAll, title: t('collapseAll') }, t('collapseAll')),
+              ),
+        ),
+        fileMode !== 'list' && filePathsTruncated
+          ? h('div', { style: styles.hint },
+              h(Icon, { name: 'alert', size: 12 }),
+              h('span', { style: { marginLeft: 4 } }, fileResults.length >= fileTotal
+                // The cap lives in the file listing itself, so there is no visible
+                // cut to blame on the query — say what really happened instead of
+                // printing "the first N of N".
+                ? fill(t('filesTreeListingCapped'), { rows: fileResults.length })
+                : fill(t('filesTreeCapped'), { rows: fileResults.length, total: fileTotal })),
+            )
+          : null,
         h('div', { style: styles.splitRow },
           h('div', { style: styles.resultsCol },
             fileResults.length === 0
               ? filesEmpty
-              : h('div', { style: styles.scroll, className: SCROLL_CLASS }, h('div', { style: styles.list }, ...fileResultRows)),
+              : h('div', { style: styles.scroll, className: SCROLL_CLASS },
+                  h('div', { style: styles.list }, ...(fileMode === 'list' ? fileResultRows : fileTreeRows())),
+                ),
           ),
           h('div', { style: styles.previewCol },
             PreviewPane({ t, preview: filePreview, busy: filePreviewBusy, onOpen: () => { openFileHit(fileResults[fileActive]) } }),
           ),
         ),
-        pagerBar(filePage, filePages, fileTotal, setFilePage, filePageSize, chooseFilePageSize),
+        // The tree shows every match at once, so a pager would page a list that is
+        // already complete and cut directories apart.
+        fileMode === 'list' ? pagerBar(filePage, filePages, fileTotal, setFilePage, filePageSize, chooseFilePageSize) : null,
       )
 
       // ----- recent view -------------------------------------------------
@@ -4375,6 +4587,8 @@ window.__ModuleLoader__.load({
         panelMemory.fileQuery = ''
         panelMemory.filePage = 0
         panelMemory.filePageSize = DEFAULT_PAGE_SIZE
+        panelMemory.fileMode = 'list'
+        panelMemory.fileCollapsed = []
         panelMemory.recentQuery = ''
         panelMemory.everywhereQuery = ''
         panelMemory.textQuery = ''
@@ -4476,6 +4690,7 @@ window.__ModuleLoader__.load({
               searchHint: '支持类名、包名/路径片段与驼峰缩写，用 - 或 / 组合（Ctrl+Shift+N 打开）',
               commandSearch: '检索 Java 类',
               clear: '清空',
+      close: '关闭',
               refresh: '刷新',
               repoPath: '仓库根目录',
               repoPathHint: '仓库根目录（默认跟随会话工作区）',
@@ -4517,6 +4732,8 @@ window.__ModuleLoader__.load({
               expandAll: '展开全部',
               collapseAll: '折叠全部',
               filesTruncatedHint: '目录文件过多，只列出了前一部分；建议把根目录定位到具体项目',
+              filesTreeCapped: '这一页树只画了前 {rows} 个匹配（共 {total} 个），缩小关键词可以看到全部',
+      filesTreeListingCapped: '文件清单本身只到 {rows} 个（已达上限），可能还有文件没被列出',
               readOnly: '只读',
               indexBuilding: '正在索引 Java 类…{progress}%（共 {files} 个文件）',
               indexReady: '索引就绪：{total} 个类型 · {files} 个文件 · {failed} 个解析失败 · {ms} ms',
@@ -4634,6 +4851,7 @@ window.__ModuleLoader__.load({
               searchHint: 'Name, package/path fragment or camel-case initials; combine with - or / (Ctrl+Shift+N opens)',
               commandSearch: 'Search Java classes',
               clear: 'Clear',
+      close: 'Close',
               refresh: 'Refresh',
               repoPath: 'Repository root',
               repoPathHint: 'Repository root (session workspace by default)',
@@ -4675,6 +4893,8 @@ window.__ModuleLoader__.load({
               expandAll: 'Expand all',
               collapseAll: 'Collapse all',
               filesTruncatedHint: 'Too many files in this root — only part of the list is shown. Point the root at one project.',
+              filesTreeCapped: 'This tree draws the first {rows} of {total} matches — narrow the query to see them all',
+      filesTreeListingCapped: 'The file listing itself stops at {rows} files (its cap) — more may exist',
               readOnly: 'read-only',
               indexBuilding: 'Indexing Java classes… {progress}% ({files} files)',
               indexReady: 'Index ready: {total} types · {files} files · {failed} failed · {ms} ms',
