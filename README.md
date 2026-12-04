@@ -428,7 +428,7 @@ view does not re-walk a large tree.
 
 **A query never walks the tree.** On a 40,472-file repository a search used to list
 and stat every file before scoring anything, which took 7.3–8.4 s. The index now
-answers from memory (507–680 ms on that corpus) and reconciles with the filesystem
+answers from memory (552–713 ms on that corpus) and reconciles with the filesystem
 behind the answer — one walk per root, shared by every keystroke, by "Go to File"
 and by "Find in path", and it runs at most once per burst. A cold workspace answers
 `building` at once instead of holding the request open, and a walk that hits its

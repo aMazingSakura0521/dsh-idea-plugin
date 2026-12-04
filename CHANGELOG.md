@@ -13,7 +13,7 @@ All notable changes to this project are documented here. The format follows
 - **A query no longer walks the workspace.** On a 40,472-file repository a class
   search took 7.3–8.4 s because every query listed and stat'ed every file before
   scoring. The index now answers from memory and reconciles behind the answer: the
-  same query returns in 507–680 ms, a freshly started process in 844 ms (178–279 ms
+  same query returns in 552–713 ms, a freshly started process in 844–1253 ms (178–279 ms
   of which is reading the 27 MiB cache), and the walk runs once per root in the
   background instead of once per keystroke.
 - **A cold workspace answers immediately.** The first query returns

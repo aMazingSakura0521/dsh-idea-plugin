@@ -301,9 +301,10 @@ reconcile; four concurrent searches run one walk (`watches` measured at 15.07 s
 today); a truncated walk leaves the entry count unchanged; the Text tab answers from
 the shared listing in ≤ 500 ms on this corpus instead of 8.2 s.
 
-**Shipped (1.2.0), measured on the 40,472-file corpus:** warm query 507–680 ms
-(p95 639, ten queries, `walks` unchanged), down from 7.3–8.4 s; a fresh process
-with the 27 MiB cache answers in 844 ms (178–279 ms of that is the cache parse, the
+**Shipped (1.2.0), measured on the 40,472-file corpus:** warm query 552–713 ms
+(p95 700, ten queries, `walks` unchanged), down from 7.3–8.4 s — that is the P0
+ceiling, and P1 (§7) is what removes the remaining scoring; a fresh process with the
+27 MiB cache answers in 844–1253 ms (178–279 ms of that is the cache parse, the
 rest is the scoring P1 will remove); `/index/files` and `/index/text` answer
 `pending` in 0–1 ms instead of walking 1.8–2.4 s and 8.2 s; one reconcile per root
 under a 16-keystroke burst and four concurrent starts (mutation-probed: removing the
