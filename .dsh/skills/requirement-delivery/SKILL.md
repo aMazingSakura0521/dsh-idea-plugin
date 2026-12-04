@@ -14,7 +14,7 @@ description: 用一个需求做一次交付时使用：以目标驱动分析代�
 
 ```bash
 node "<本 skill 目录>/scripts/new-run.mjs" "<需求短名>"
-# 例：node "C:\Users\Dell\.dsh\skills\requirement-delivery\scripts\new-run.mjs" "index-latency"
+# 例（本仓库内）：node .dsh/skills/requirement-delivery/scripts/new-run.mjs "index-latency"
 ```
 
 它会在本 skill 的 `runs/<yyyyMMdd>-<slug>/` 下生成 `00-goal.md`、`01-scope.md`、

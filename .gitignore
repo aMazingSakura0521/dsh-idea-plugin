@@ -2,7 +2,10 @@
 node_modules/
 
 # Local caches and logs produced by the plugin at runtime
-.dsh/
+.dsh/*
+# … except the agent skills that live with this repository. They are tracked, and
+# each skill's own .gitignore hides the artifacts of its runs/ directory.
+!.dsh/skills/
 *.log
 *.tmp
 dsh-idea-plugin-client.*

@@ -60,6 +60,7 @@ lib/preflight.js          /env/check answers
 scripts/verify*.mjs       the offline suites
 docs/DESIGN.md            why the seams are where they are
 docs/agents/*.md          the references listed above
+.dsh/skills/<name>/       agent skills kept with the repo (runs/ is gitignored)
 ```
 
 ## 3. Commands
