@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.3.1] — 2026-12-04
+
+### Fixed
+
+- **An empty search box in the Files tree drew nothing.** Switching to
+  **Directory** or **Module** with an empty query left the view on its hint, which
+  reads as "this grouping is broken" — the flat list has always answered an empty
+  box with the workspace, and the tree now does the same (up to the 5 000-path
+  cap, with a hint that names the workspace's real file count instead of blaming a
+  query nobody typed). The tree mode was additionally capped at a sentence that
+  assumed a query, so a capped empty-box tree said "narrow the query"; it now says
+  how much of the workspace it drew (`filesTreeWorkspaceCapped`, both locales).
+
 ## [1.3.0] — 2026-12-04
 
 ### Added

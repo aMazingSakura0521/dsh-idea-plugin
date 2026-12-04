@@ -1948,17 +1948,11 @@ window.__ModuleLoader__.load({
       // exists, and it pages the same way the class search does.
       React.useEffect(() => {
         if (view !== 'files') return undefined
-        // An empty box in tree mode would draw the whole workspace — up to the
-        // 20 000-path cap — as one tree. IDEA shows its hint and waits for a
-        // query, and so does this: no request, no rows.
-        if (fileMode !== 'list' && fileQuery.trim() === '') {
-          setFileResults([])
-          setFileTotal(0)
-          setFileActive(-1)
-          setFilePathsTruncated(false)
-          setSearching(false)
-          return undefined
-        }
+        // An empty box is not "nothing to show": the list has always answered it
+        // with the workspace, and the tree must do the same or switching to 目录
+        // looks like the view is broken. The reply caps the tree at
+        // FILE_TREE_MAX and says so, so a big workspace stays honest instead of
+        // silently drawing a partial tree.
         let alive = true
         let timer
         // While the host reports `pending` the listing is still being walked, so
@@ -3204,12 +3198,19 @@ window.__ModuleLoader__.load({
         fileMode !== 'list' && filePathsTruncated
           ? h('div', { style: styles.hint },
               h(Icon, { name: 'alert', size: 12 }),
-              h('span', { style: { marginLeft: 4 } }, fileResults.length >= fileTotal
-                // The cap lives in the file listing itself, so there is no visible
-                // cut to blame on the query — say what really happened instead of
-                // printing "the first N of N".
-                ? fill(t('filesTreeListingCapped'), { rows: fileResults.length })
-                : fill(t('filesTreeCapped'), { rows: fileResults.length, total: fileTotal })),
+              h('span', { style: { marginLeft: 4 } },
+                // Three different truths, so three different sentences: the tree
+                // hit its own cap while filtering, the box is empty and the
+                // workspace itself is bigger than one reply, or the file listing
+                // stopped at its cap before the query ever ran.
+                fileQuery.trim() === ''
+                  ? fill(t('filesTreeWorkspaceCapped'), { rows: fileResults.length, total: fileTotal })
+                  : fileResults.length >= fileTotal
+                    // The cap lives in the file listing itself, so there is no
+                    // visible cut to blame on the query — say what really
+                    // happened instead of printing "the first N of N".
+                    ? fill(t('filesTreeListingCapped'), { rows: fileResults.length })
+                    : fill(t('filesTreeCapped'), { rows: fileResults.length, total: fileTotal })),
             )
           : null,
         h('div', { style: styles.splitRow },
@@ -4733,7 +4734,8 @@ window.__ModuleLoader__.load({
               collapseAll: '折叠全部',
               filesTruncatedHint: '目录文件过多，只列出了前一部分；建议把根目录定位到具体项目',
               filesTreeCapped: '这一页树只画了前 {rows} 个匹配（共 {total} 个），缩小关键词可以看到全部',
-      filesTreeListingCapped: '文件清单本身只到 {rows} 个（已达上限），可能还有文件没被列出',
+              filesTreeListingCapped: '文件清单本身只到 {rows} 个（已达上限），可能还有文件没被列出',
+              filesTreeWorkspaceCapped: '工程共 {total} 个文件，这里只画了前 {rows} 个；输入关键词可以把目标找出来',
               readOnly: '只读',
               indexBuilding: '正在索引 Java 类…{progress}%（共 {files} 个文件）',
               indexReady: '索引就绪：{total} 个类型 · {files} 个文件 · {failed} 个解析失败 · {ms} ms',
@@ -4894,7 +4896,8 @@ window.__ModuleLoader__.load({
               collapseAll: 'Collapse all',
               filesTruncatedHint: 'Too many files in this root — only part of the list is shown. Point the root at one project.',
               filesTreeCapped: 'This tree draws the first {rows} of {total} matches — narrow the query to see them all',
-      filesTreeListingCapped: 'The file listing itself stops at {rows} files (its cap) — more may exist',
+              filesTreeListingCapped: 'The file listing itself stops at {rows} files (its cap) — more may exist',
+              filesTreeWorkspaceCapped: 'The workspace holds {total} files; this tree draws the first {rows} — type a query to pick yours',
               readOnly: 'read-only',
               indexBuilding: 'Indexing Java classes… {progress}% ({files} files)',
               indexReady: 'Index ready: {total} types · {files} files · {failed} failed · {ms} ms',

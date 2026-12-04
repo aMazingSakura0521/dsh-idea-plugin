@@ -994,13 +994,25 @@ check(
   filesTreeError || filesTreeText.slice(-240),
 )
 
-// An empty box in tree mode used to ask the host for the whole workspace — up to
-// the 20 000-path cap — and draw it as one tree. IDEA shows its hint instead.
+// An empty box is not "nothing to show": the list has always answered it with the
+// workspace, so the tree must do the same — otherwise switching to 目录 looks
+// broken. IDEA behaves the same way.
 let treeEmptyError = ''
 let treeEmptyText = ''
 try {
   replies['/index/files'] = async ({ body }) => (body !== null && body.paths === true
-    ? { state: 'ready', root: 'D:/repo', query: '', results: [], paths: ['demo-a/src/Only.java'], total: 1, pathsTruncated: false, treeLimit: 5000, modules: [], ms: 1 }
+    ? {
+        state: 'ready',
+        root: 'D:/repo',
+        query: '',
+        results: [],
+        paths: ['demo-a/src/Only.java'],
+        total: 1,
+        pathsTruncated: false,
+        treeLimit: 5000,
+        modules: [{ dir: 'demo-a', name: 'demo-a' }],
+        ms: 1,
+      }
     : listFilesReply)
   const panel = await mount(panelBody.Component, panelProps)
   const segment = button(panel.node, 't:filesTab')
@@ -1017,16 +1029,68 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 400))
   view = await panel.settle()
   const after = record.requests.filter((call) => call.path === '/index/files').length
+  const treeCall = record.requests.filter((call) => call.path === '/index/files').pop()
   treeEmptyText = text(view)
-  if (after !== before) throw new Error(`an empty box still asked for the workspace (${before} -> ${after})`)
-  if (treeEmptyText.includes('Only.java')) throw new Error('the whole workspace was drawn under an empty box')
-  if (!treeEmptyText.includes('t:emptyFileTitle')) throw new Error('the empty-query hint disappeared')
+  if (after <= before) throw new Error(`an empty box never asked for the workspace (${before} -> ${after})`)
+  if (treeCall === undefined || treeCall.body === null || treeCall.body.paths !== true) {
+    throw new Error(`the empty-box tree request did not ask for the set: ${JSON.stringify(treeCall && treeCall.body)}`)
+  }
+  if (!treeEmptyText.includes('Only.java')) throw new Error('the empty box drew no tree even though the host answered one')
+  if (!treeEmptyText.includes('demo-a')) throw new Error('the module header of the empty-box tree is missing')
 } catch (cause) {
   treeEmptyError = String(cause && cause.message ? cause.message : cause)
 } finally {
   replies['/index/files'] = listFilesReply
 }
-check('a tree with an empty box draws no rows and asks for nothing', treeEmptyError === '', `${treeEmptyError} | text=${treeEmptyText.slice(-240)}`)
+check('a tree with an empty box draws the workspace', treeEmptyError === '', `${treeEmptyError} | text=${treeEmptyText.slice(-240)}`)
+
+// An empty box on a workspace bigger than one reply must say how much it drew,
+// not blame a query that was never typed.
+let treeWorkspaceCapError = ''
+let treeWorkspaceCapText = ''
+try {
+  replies['/index/files'] = async ({ body }) => (body !== null && body.paths === true
+    ? {
+        state: 'ready',
+        root: 'D:/repo',
+        query: '',
+        results: [],
+        paths: ['demo-a/src/Only.java'],
+        total: 54922,
+        pathsTruncated: true,
+        treeLimit: 5000,
+        modules: [{ dir: 'demo-a', name: 'demo-a' }],
+        ms: 1,
+      }
+    : listFilesReply)
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:filesTab')
+  if (segment === undefined) throw new Error('no Files segment')
+  segment.props.onClick()
+  let view = await panel.settle()
+  button(view, 't:groupBy').props.onClick()
+  view = await panel.settle()
+  button(view, 't:viewDir').props.onClick()
+  view = await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  view = await panel.settle()
+  treeWorkspaceCapText = text(view)
+  if (!treeWorkspaceCapText.includes('t:filesTreeWorkspaceCapped')) {
+    throw new Error('a capped empty-box tree did not say how much of the workspace it drew')
+  }
+  if (treeWorkspaceCapText.includes('t:filesTreeCapped')) {
+    throw new Error('a capped empty-box tree blamed the query')
+  }
+} catch (cause) {
+  treeWorkspaceCapError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  replies['/index/files'] = listFilesReply
+}
+check(
+  'a capped empty-box tree says how much of the workspace it drew',
+  treeWorkspaceCapError === '',
+  `${treeWorkspaceCapError} | text=${treeWorkspaceCapText.slice(-240)}`,
+)
 
 // A tree that hit the 20 000-path cap must say so, and it must distinguish "the
 // query is too broad" from "the file listing itself is capped" — the latter has

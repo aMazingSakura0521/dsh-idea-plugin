@@ -326,9 +326,12 @@ switches between a flat list and a tree, the way IDEA's project view does it:
 
 The tree shows the whole match set rather than one page (up to 5 000 paths); if
 a query is so broad that the cap clips the tree, the hint above the list says
-which rows are missing instead of pretending the view is complete. The group
-mode and the folded directories are remembered, so coming back to the panel
-finds the view the way you left it.
+which rows are missing instead of pretending the view is complete. **An empty box
+draws the workspace itself**, the way IDEA's project view does — the list has
+always answered an empty box with the files it holds, and the tree does the same,
+capped at 5 000 paths with a hint that names the real total. The group mode and
+the folded directories are remembered, so coming back to the panel finds the view
+the way you left it.
 
 ### Text
 
