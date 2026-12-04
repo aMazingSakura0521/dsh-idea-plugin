@@ -316,13 +316,17 @@ switches between a flat list and a tree, the way IDEA's project view does it:
 
 - **Directory** folds every match into the directories it lives in. A chain that
   holds nothing but one child directory is compacted into a single row
-  (`main/java/demo`), so a deep tree starts readable. Each directory row shows
-  how many matches are under it; click it to fold or unfold.
+  (`src/main/java/demo`), so a deep tree starts readable. Each directory row shows
+  how many matches are under it; click it to unfold or fold it again.
 - **Module** puts one header row per build module — a directory holding
-  `pom.xml`, `build.gradle` or `build.gradle.kts` — with its own tree underneath.
+  `pom.xml`, `build.gradle` or `build.gradle.kts` — with its own tree underneath,
+  drawn relative to the module root (no repeated module directory at the top).
   Files outside every module are not dropped; they get their own group.
-- **Expand all** and **Collapse all** sit on the right of the toolbar in tree
-  mode.
+- **Expand all** and **Collapse all** sit on the right of the toolbar in tree mode.
+  The tree opens **folded**, like a project view nobody has touched, so a 5 000-path
+  reply paints a few rows until you ask for more. When **Expand all** would unfold
+  more than 400 files it asks first, with the real count — one click that draws
+  thousands of rows in a single frame is a stall, not a preference.
 
 The tree shows the whole match set rather than one page (up to 5 000 paths); if
 a query is so broad that the cap clips the tree, the hint above the list says
@@ -330,8 +334,8 @@ which rows are missing instead of pretending the view is complete. **An empty bo
 draws the workspace itself**, the way IDEA's project view does — the list has
 always answered an empty box with the files it holds, and the tree does the same,
 capped at 5 000 paths with a hint that names the real total. The group mode and
-the folded directories are remembered, so coming back to the panel finds the view
-the way you left it.
+the unfolded directories are remembered, so coming back to the panel finds the
+view the way you left it; another workspace starts folded again.
 
 ### Text
 

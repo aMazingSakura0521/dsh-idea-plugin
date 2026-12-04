@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-04
+
+### Changed
+
+- **The Files tree starts folded**, like a project view nobody has touched. The
+  panel now remembers the directories you *unfolded* instead of the ones you folded,
+  so the zero state is "everything shut": a 5 000-path reply paints a few rows
+  until you ask for more, instead of drawing every leaf on every keystroke. A
+  different workspace starts folded again.
+- **Module trees are drawn relative to their module.** The module header is the
+  root, so the chain below it now compacts to `src/main/java/demo` rather than
+  repeating `demo-a` as the first row inside `demo-a`.
+- **Expand all asks first on a big tree.** Above 400 files the button opens a small
+  question with the real count (`filesExpandAskTitle` / `filesExpandAsk` /
+  `filesExpandYes` / `filesExpandNo`, both locales); cancelling changes nothing and
+  the tree stays folded. Below that it expands at once, as before.
+
 ## [1.3.1] — 2026-12-04
 
 ### Fixed

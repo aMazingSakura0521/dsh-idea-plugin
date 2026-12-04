@@ -110,3 +110,10 @@ uses the resolver, hardens the environment (`GIT_TERMINAL_PROMPT=0`,
   neutral in both themes). The panel follows light and dark themes and a narrow
   sidebar.
 - Keyboard paths are part of the contract: `↑/↓`, `Enter`, `Esc`, header segments.
+- The Files tree folds **by default**: `panelMemory.fileExpanded` holds the folders
+  the user *opened* (a `Set`, keyed `module|dir`), so the zero value is "everything
+  shut" and a 5 000-path reply paints only its top rows. Unfold state is per
+  workspace — a root change clears the set — and `FILE_EXPAND_ASK = 400` is the
+  point where **Expand all** stops unfolding at once and asks with the real file
+  count (`fileAsk` → `styles.pickerWrap` card). Module trees are built from paths
+  relative to the module root, so the header is the root instead of repeating it.

@@ -360,6 +360,16 @@ function hasFileRow(node, path) {
     && typeof candidate.props.title === 'string' && candidate.props.title === path)
 }
 
+/**
+ * A folder or module row of the Files tree, found by its visible title: the
+ * label a compacted chain carries (`main/java/demo`) or a module name. File rows
+ * carry the full relative path, so the two never collide.
+ */
+function treeRow(node, title) {
+  return nodes(node).find((candidate) => candidate.type === 'button'
+    && typeof candidate.props.title === 'string' && candidate.props.title === title)
+}
+
 /** Text content of a rendered subtree. */
 function text(node) {
   if (node === null || node === undefined || typeof node === 'boolean') return ''
@@ -941,14 +951,17 @@ try {
       throw new Error(`tree mode did not ask for the whole set: ${JSON.stringify(treeCall && treeCall.body)}`)
     }
     if (!filesTreeText.includes('demo-a') || !filesTreeText.includes('demo-b')) throw new Error('module headers missing')
-    if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('the tree did not start open')
+    // Everything folds shut by default, like a project view nobody has touched:
+    // five thousand leaves are not drawn until the user asks for them.
+    if (hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('the tree started open')
     if (filesTreeText.includes('t:prevPage')) throw new Error('the pager is still drawn in tree mode')
-    const folder = nodes(view).find((candidate) => candidate.type === 'button'
-      && candidate.props && typeof candidate.props.title === 'string' && candidate.props.title.includes('main/java/demo'))
-    if (folder === undefined) throw new Error('the middle packages were not compacted into one row')
-    folder.props.onClick()
+    const moduleRow = treeRow(view, 'demo-a')
+    if (moduleRow === undefined) throw new Error('no module header row to open')
+    moduleRow.props.onClick()
     view = await panel.settle()
-    if (hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('folding a folder left its files open')
+    const folder = treeRow(view, 'src/main/java/demo')
+    if (folder === undefined) throw new Error('the middle packages were not compacted into one row')
+    if (hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('opening a module drew its files')
     folder.props.onClick()
     view = await panel.settle()
     if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('unfolding a folder did not bring its files back')
@@ -962,10 +975,11 @@ try {
     expand.props.onClick()
     view = await panel.settle()
     filesTreeText = text(view)
+    if (filesTreeText.includes('t:filesExpandAskTitle')) throw new Error('a small tree asked before expanding')
     if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java') || !hasFileRow(view, 'demo-b/src/Other.java')) throw new Error('expand all did not bring the files back')
     if (!hasFileRow(view, 'docs/HelloGuide.md')) throw new Error('a file outside every module was dropped')
     // Directory mode is a different grouping, not the same tree under another
-    // caption: it draws one tree and no module header rows at all.
+    // caption: it draws one tree, no module header rows, and it also starts shut.
     button(view, 't:groupBy').props.onClick()
     view = await panel.settle()
     const dirOption = button(view, 't:viewDir')
@@ -980,8 +994,15 @@ try {
     }
     const dirText = text(view)
     if (dirText.includes('t:repoRoot')) throw new Error('directory mode still draws module headers')
-    if (!dirText.includes('main/java/demo')) throw new Error('directory mode lost the compacted row')
-    if (!dirText.includes('HelloGuide.md')) throw new Error('directory mode dropped a root file')
+    if (hasFileRow(view, 'docs/HelloGuide.md')) throw new Error('directory mode started open')
+    const docsRow = treeRow(view, 'docs')
+    if (docsRow === undefined) throw new Error('directory mode has no root folder row')
+    docsRow.props.onClick()
+    view = await panel.settle()
+    if (!hasFileRow(view, 'docs/HelloGuide.md')) throw new Error('directory mode dropped a root file')
+    button(view, 't:expandAll').props.onClick()
+    view = await panel.settle()
+    if (!text(view).includes('demo-a/src/main/java/demo')) throw new Error('directory mode lost the compacted row')
   }
 } catch (cause) {
   filesTreeError = String(cause && cause.message ? cause.message : cause)
@@ -1035,8 +1056,18 @@ try {
   if (treeCall === undefined || treeCall.body === null || treeCall.body.paths !== true) {
     throw new Error(`the empty-box tree request did not ask for the set: ${JSON.stringify(treeCall && treeCall.body)}`)
   }
-  if (!treeEmptyText.includes('Only.java')) throw new Error('the empty box drew no tree even though the host answered one')
   if (!treeEmptyText.includes('demo-a')) throw new Error('the module header of the empty-box tree is missing')
+  // Folded by default, so the leaf only appears once its module is opened — the
+  // tree did draw the workspace, it just does not paint every leaf up front.
+  const emptyModule = treeRow(view, 'demo-a')
+  if (emptyModule === undefined) throw new Error('the empty-box tree has no module row to open')
+  emptyModule.props.onClick()
+  view = await panel.settle()
+  const onlyFolder = treeRow(view, 'src')
+  if (onlyFolder === undefined) throw new Error('the module drew no folder for its own file')
+  onlyFolder.props.onClick()
+  view = await panel.settle()
+  if (!text(view).includes('Only.java')) throw new Error('opening the module of the empty-box tree drew nothing')
 } catch (cause) {
   treeEmptyError = String(cause && cause.message ? cause.message : cause)
 } finally {
@@ -1091,6 +1122,54 @@ check(
   treeWorkspaceCapError === '',
   `${treeWorkspaceCapError} | text=${treeWorkspaceCapText.slice(-240)}`,
 )
+
+// "Expand all" on a tree bigger than FILE_EXPAND_ASK (400) must ask first: one
+// click that draws 5 000 leaves in a frame is a stall, not a preference.
+let treeAskError = ''
+let treeAskText = ''
+try {
+  const manyPaths = Array.from({ length: 450 }, (_, at) => `big/src/File${at}.java`)
+  replies['/index/files'] = async ({ body }) => (body !== null && body.paths === true
+    ? { state: 'ready', root: 'D:/repo', query: '', results: [], paths: manyPaths, total: manyPaths.length, pathsTruncated: false, treeLimit: 5000, modules: [], ms: 1 }
+    : listFilesReply)
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:filesTab')
+  if (segment === undefined) throw new Error('no Files segment')
+  segment.props.onClick()
+  let view = await panel.settle()
+  button(view, 't:groupBy').props.onClick()
+  view = await panel.settle()
+  button(view, 't:viewDir').props.onClick()
+  view = await panel.settle()
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  view = await panel.settle()
+  if (hasFileRow(view, 'big/src/File1.java')) throw new Error('the big tree started open')
+  button(view, 't:expandAll').props.onClick()
+  view = await panel.settle()
+  treeAskText = text(view)
+  if (!treeAskText.includes('t:filesExpandAskTitle')) throw new Error('expand all did not ask on a big tree')
+  if (!treeAskText.includes('t:filesExpandYes') || !treeAskText.includes('t:filesExpandNo')) {
+    throw new Error('the question offered no answer')
+  }
+  if (hasFileRow(view, 'big/src/File1.java')) throw new Error('the tree expanded while the question was open')
+  // Cancel first: a misclick must not unfold anything.
+  button(view, 't:filesExpandNo').props.onClick()
+  view = await panel.settle()
+  if (text(view).includes('t:filesExpandAskTitle')) throw new Error('cancel left the question on screen')
+  if (hasFileRow(view, 'big/src/File1.java')) throw new Error('cancel expanded the tree anyway')
+  button(view, 't:expandAll').props.onClick()
+  view = await panel.settle()
+  button(view, 't:filesExpandYes').props.onClick()
+  view = await panel.settle()
+  treeAskText = text(view)
+  if (treeAskText.includes('t:filesExpandAskTitle')) throw new Error('the question stayed after a yes')
+  if (!hasFileRow(view, 'big/src/File1.java')) throw new Error('confirming did not expand the tree')
+} catch (cause) {
+  treeAskError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  replies['/index/files'] = listFilesReply
+}
+check('a big tree asks before expanding everything', treeAskError === '', `${treeAskError} | text=${treeAskText.slice(-240)}`)
 
 // A tree that hit the 20 000-path cap must say so, and it must distinguish "the
 // query is too broad" from "the file listing itself is capped" — the latter has
@@ -1169,12 +1248,15 @@ try {
   view = await panel.settle()
   await new Promise((resolve) => setTimeout(resolve, 320))
   view = await panel.settle()
-  const folder = nodes(view).find((candidate) => candidate.type === 'button'
-    && candidate.props && typeof candidate.props.title === 'string' && candidate.props.title.includes('main/java/demo'))
+  const module = treeRow(view, 'demo-a')
+  if (module === undefined) throw new Error('no module header row to open')
+  module.props.onClick()
+  view = await panel.settle()
+  const folder = treeRow(view, 'src/main/java/demo')
   if (folder === undefined) throw new Error('the middle packages were not compacted into one row')
   folder.props.onClick()
   view = await panel.settle()
-  if (hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('folding a folder left its files open')
+  if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('opening a folder did not draw its files')
   button(view, 't:gitTab').props.onClick()
   view = await panel.settle()
   const rootInput = nodes(view).find((candidate) => candidate.type === 'input' && candidate.props['aria-label'] === 't:repoPath')
@@ -1186,7 +1268,16 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 400))
   view = await panel.settle()
   foldRootText = text(view)
-  if (!hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) throw new Error('a fold from another workspace still hides this one')
+  // The opens belong to the old workspace: another one starts folded again,
+  // because `src/main/java/demo` exists in both and must not arrive open.
+  if (hasFileRow(view, 'demo-a/src/main/java/demo/Deep.java')) {
+    throw new Error('an open folder from another workspace still shows this one')
+  }
+  const newModule = treeRow(view, 'demo-a')
+  if (newModule === undefined) throw new Error('the new workspace drew no module row')
+  newModule.props.onClick()
+  view = await panel.settle()
+  if (!treeRow(view, 'src/main/java/demo')) throw new Error('the new workspace lost its compacted row')
 } catch (cause) {
   foldRootError = String(cause && cause.message ? cause.message : cause)
 } finally {
