@@ -8,13 +8,13 @@
  * Run with the desktop Node (Electron in Node mode):
  *   ELECTRON_RUN_AS_NODE=1 "<DeepSeek Harness.exe>" scripts/verify.mjs
  */
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, chmodSync, readdirSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, chmodSync, readdirSync, existsSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createApi } from '../lib/api.js'
 import { candidatesFor, clearExecutableCache, describeSearch, resolveExecutable, setExecutableOverride } from '../lib/executables.js'
-import { createIndexer, scoreMatch } from '../lib/indexer.js'
+import { createIndexer, collect, scoreMatch } from '../lib/indexer.js'
 import { environment } from '../lib/preflight.js'
 import { forgetRecent, listRecent, touchRecent } from '../lib/recent.js'
 import { searchText } from '../lib/text.js'
@@ -294,6 +294,22 @@ async function waitForIndex(limitMs = 15000) {
   return last
 }
 
+/**
+ * Wait until the workspace file listing exists. `/index/files` and `/index/text`
+ * answer `pending: true` on a cold root instead of walking the tree inside the
+ * request, so a test that needs the rows waits for the background walk.
+ */
+async function waitForPaths(index, root, limitMs = 15000) {
+  const started = Date.now()
+  let listing = null
+  while (Date.now() - started < limitMs) {
+    listing = await index.paths(root)
+    if (listing.pending !== true && listing.files.length > 0) return listing
+    await new Promise((done) => setTimeout(done, 100))
+  }
+  return listing
+}
+
 console.log('index:')
 const indexStatus = await call(api, { url: '/dsh-idea-plugin/api/index/status', body: { root } })
 check('status waits for a first build', indexStatus.status === 200 && ['idle', 'building', 'ready'].includes(indexStatus.json.state), JSON.stringify(indexStatus.json))
@@ -319,7 +335,7 @@ for (const name of ['One', 'Two']) {
 }
 const lifeIndexer = createIndexer({ cacheDirectory: join(tmpdir(), `dsh-idea-verify-life-${String(process.pid)}`) })
 const started = await call(api, { url: '/dsh-idea-plugin/api/index/start', body: { root: lifeRoot }, index: lifeIndexer })
-check('start kicks the build before any query', started.status === 200 && ['building', 'ready'].includes(started.json.state), JSON.stringify(started.json))
+check('start kicks the build before any query', started.status === 200 && (started.json.walking === true || ['building', 'ready'].includes(started.json.state)), JSON.stringify(started.json))
 async function waitLife(limitMs = 15000) {
   const startedAt = Date.now()
   while (Date.now() - startedAt < limitMs) {
@@ -341,6 +357,234 @@ await lifeIndexer.touch(lifeRoot, 'One.java')
 const gone = await call(api, { url: '/dsh-idea-plugin/api/index/search', body: { root: lifeRoot, query: 'One' }, index: lifeIndexer })
 check('a deleted file stops answering', !gone.json.results.some((row) => row.name === 'One'), JSON.stringify(gone.json.results))
 rmSync(lifeRoot, { recursive: true, force: true, maxRetries: 5 })
+
+// ---- P4: the query path does not walk (docs/PERFORMANCE.md §7 P0) -----------
+// On the benchmark corpus a query took 7.3–8.4 s because `search` awaited a full
+// tree walk. These checks pin the four properties that removed it: a cold query
+// answers "building" at once, a warm query scores only, a burst shares one walk,
+// and a truncated walk never deletes rows.
+console.log('index latency:')
+const latencyRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-latency-'))
+const latencyCache = join(tmpdir(), `dsh-idea-latency-cache-${String(process.pid)}`)
+mkdirSync(join(latencyRoot, 'src'), { recursive: true })
+for (let at = 0; at < 6; at += 1) {
+  writeFileSync(join(latencyRoot, 'src', `Type${at}.java`), `package demo;\n\npublic class Type${at} {}\n`)
+}
+let walks = 0
+let truncateNext = 0
+// The walk is deliberately slow: a query that still awaited it could not answer
+// under 350 ms, so the timing checks mean something on a six-file fixture.
+let walkDelayMs = 400
+/** A counted collect: 1 more `walks` per tree walk, and the ability to look cut short. */
+async function countedCollect(root, limit, options) {
+  walks += 1
+  if (walkDelayMs > 0) await new Promise((done) => setTimeout(done, walkDelayMs))
+  const listed = await collect(root, limit, options)
+  if (truncateNext > 0) {
+    truncateNext -= 1
+    return { ...listed, files: listed.files.slice(0, 1), truncated: true, skipped: listed.files.length - 1, total: listed.total }
+  }
+  return listed
+}
+const latencyIndexer = createIndexer({ cacheDirectory: latencyCache, collect: countedCollect })
+const latencyApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', latencyIndexer)
+const coldStarted = Date.now()
+const cold = await call(latencyApi, { url: '/dsh-idea-plugin/api/index/search', body: { root: latencyRoot, query: 'Type' }, index: latencyIndexer })
+const coldElapsed = Date.now() - coldStarted
+check(
+  'a cold query answers building instead of walking',
+  cold.status === 200 && cold.json.state === 'building' && cold.json.results.length === 0 && cold.json.rebuilding === true,
+  JSON.stringify(cold.json),
+)
+check('a cold query answers in milliseconds, not seconds', coldElapsed < 350, `${String(coldElapsed)} ms`)
+async function waitLatency(limitMs = 15000) {
+  const startedAt = Date.now()
+  let last = null
+  while (Date.now() - startedAt < limitMs) {
+    last = await latencyIndexer.status(latencyRoot)
+    if (last.state === 'ready' && last.total >= 6) return last
+    if (last.state === 'error') return last
+    await new Promise((done) => setTimeout(done, 50))
+  }
+  return last
+}
+const latencyBuilt = await waitLatency()
+check('the cold answer is followed by a build', latencyBuilt !== null && latencyBuilt.state === 'ready' && latencyBuilt.total === 6, JSON.stringify(latencyBuilt))
+check('the build came from exactly one walk', walks === 1, String(walks))
+const warmWalks = walks
+const warmTimes = []
+for (let at = 0; at < 10; at += 1) {
+  const reply = await call(latencyApi, { url: '/dsh-idea-plugin/api/index/search', body: { root: latencyRoot, query: 'Type' }, index: latencyIndexer })
+  if (reply.json.state !== 'ready' || reply.json.results.length !== 6) {
+    console.log('  FAIL a warm query stays ready on every keystroke —', JSON.stringify(reply.json))
+  }
+  warmTimes.push(Number(reply.json.ms) || 0)
+}
+check('a warm query never walks', walks === warmWalks && latencyIndexer.stats().walks === warmWalks, `${String(walks)} vs ${String(warmWalks)}`)
+check('a warm query measures the scoring, not the walk', warmTimes.every((ms) => ms < 700) && warmTimes.every((ms) => Number.isFinite(ms)), JSON.stringify(warmTimes))
+check(
+  'a warm reply reports no scan time',
+  warmTimes.length === 10 && (await call(latencyApi, { url: '/dsh-idea-plugin/api/index/search', body: { root: latencyRoot, query: 'Type' }, index: latencyIndexer })).json.scanMs === 0,
+)
+/**
+ * Wait for the walk a burst started to finish, so the next count is not polluted
+ * by a reconcile still running in the background.
+ */
+async function settleWalks(index, before, limitMs = 15000) {
+  const startedAt = Date.now()
+  while (Date.now() - startedAt < limitMs) {
+    const info = index.stats()
+    if (info.inFlight === 0 && walks > before) return info
+    await new Promise((done) => setTimeout(done, 25))
+  }
+  return index.stats()
+}
+const burstIndexer = createIndexer({ cacheDirectory: `${latencyCache}-burst`, collect: countedCollect })
+const burstWalks = walks
+const burst = await Promise.all(Array.from({ length: 16 }, () => burstIndexer.search(latencyRoot, 'Type')))
+check('a sixteen-keystroke burst answers every one', burst.length === 16 && burst.every((reply) => reply.state === 'building'), burst.map((reply) => reply.state).join(','))
+await settleWalks(burstIndexer, burstWalks)
+check('a sixteen-keystroke burst walks once', walks - burstWalks === 1, String(walks - burstWalks))
+burstIndexer.dispose()
+const parIndexer = createIndexer({ cacheDirectory: `${latencyCache}-par`, collect: countedCollect })
+const parWalks = walks
+await Promise.all([parIndexer.start(latencyRoot), parIndexer.start(latencyRoot), parIndexer.start(latencyRoot), parIndexer.start(latencyRoot)])
+await settleWalks(parIndexer, parWalks)
+check('four concurrent starts share one walk', walks - parWalks === 1, String(walks - parWalks))
+parIndexer.dispose()
+const startIndexer = createIndexer({ cacheDirectory: `${latencyCache}-start`, collect: countedCollect })
+const startApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', startIndexer)
+const startBegan = Date.now()
+const startedCold = await call(startApi, { url: '/dsh-idea-plugin/api/index/start', body: { root: latencyRoot }, index: startIndexer })
+const startElapsed = Date.now() - startBegan
+check('the start route answers without waiting for the walk', startedCold.status === 200 && startElapsed < 350 && startedCold.json.walking === true, `${String(startElapsed)} ms ${JSON.stringify(startedCold.json)}`)
+check('a walking index reports itself in status', (await startIndexer.status(latencyRoot)).walking === true)
+await settleWalks(startIndexer, parWalks + 1)
+startIndexer.dispose()
+truncateNext = 1
+const beforeTruncated = await latencyIndexer.status(latencyRoot)
+const prunesBefore = latencyIndexer.stats().prunes
+await latencyIndexer.start(latencyRoot, { full: true })
+const afterTruncated = await latencyIndexer.status(latencyRoot)
+check(
+  'a truncated walk leaves every row in place',
+  afterTruncated.total === beforeTruncated.total && afterTruncated.total === 6 && latencyIndexer.stats().prunes === prunesBefore,
+  `${String(beforeTruncated.total)} → ${String(afterTruncated.total)} prunes ${String(latencyIndexer.stats().prunes)}`,
+)
+rmSync(join(latencyRoot, 'src', 'Type5.java'), { force: true })
+await latencyIndexer.start(latencyRoot, { full: true })
+const afterDelete = await latencyIndexer.status(latencyRoot)
+// The watcher may also have removed the row (that path is covered by the
+// lifecycle checks), so this only pins "a vanished file stops answering".
+check('a deleted file stops answering', afterDelete.total === 5, JSON.stringify(afterDelete))
+// A complete walk prunes — proven without the watcher, so the counter is exactly
+// one: index, close, delete on disk, reopen and reconcile.
+const pruneRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-prune-'))
+const pruneCache = join(tmpdir(), `dsh-idea-prune-cache-${String(process.pid)}`)
+for (const name of ['Keep', 'Drop']) writeFileSync(join(pruneRoot, `${name}.java`), `package demo;\n\npublic class ${name} {}\n`)
+const pruneFirst = createIndexer({ cacheDirectory: pruneCache })
+await pruneFirst.start(pruneRoot, { full: true })
+pruneFirst.dispose()
+rmSync(join(pruneRoot, 'Drop.java'), { force: true })
+const pruneSecond = createIndexer({ cacheDirectory: pruneCache })
+await pruneSecond.start(pruneRoot)
+const pruned = await pruneSecond.status(pruneRoot)
+check('a complete walk prunes a file deleted while the index was closed', pruned.total === 1 && pruneSecond.stats().prunes === 1, `${JSON.stringify(pruned)} prunes ${String(pruneSecond.stats().prunes)}`)
+pruneSecond.dispose()
+rmSync(pruneRoot, { recursive: true, force: true, maxRetries: 5 })
+// A timed-out listing must not prune either. `listPaths` reports a budget overrun
+// as `timedOut` with `truncated: false`, so a guard that only looks at `truncated`
+// would delete every row the walk never reached — this is that exact shape, driven
+// through the injectable listing walker.
+const timeoutRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-timeout-'))
+const timeoutCache = join(tmpdir(), `dsh-idea-timeout-cache-${String(process.pid)}`)
+for (const name of ['Alpha', 'Beta']) writeFileSync(join(timeoutRoot, `${name}.java`), `package demo;\n\npublic class ${name} {}\n`)
+let listingComplete = false
+async function partialList() {
+  return { files: ['Beta.java'], truncated: false, skipped: 0, timedOut: !listingComplete, ms: 1 }
+}
+const timeoutIndexer = createIndexer({ cacheDirectory: timeoutCache, list: partialList })
+await timeoutIndexer.start(timeoutRoot, { full: true })
+const prunesBeforeTimeout = timeoutIndexer.stats().prunes
+await timeoutIndexer.start(timeoutRoot)
+const mergedRows = await timeoutIndexer.status(timeoutRoot)
+check('a timed-out listing merges and never prunes', mergedRows.total === 2 && timeoutIndexer.stats().prunes === prunesBeforeTimeout, `${String(mergedRows.total)} row(s), prunes ${String(timeoutIndexer.stats().prunes)}`)
+listingComplete = true
+await timeoutIndexer.start(timeoutRoot, { force: true })
+const shrunkRows = await timeoutIndexer.status(timeoutRoot)
+check('a complete listing prunes the row it no longer lists', shrunkRows.total === 1 && timeoutIndexer.stats().prunes === prunesBeforeTimeout + 1, `${String(shrunkRows.total)} row(s), prunes ${String(timeoutIndexer.stats().prunes)}`)
+timeoutIndexer.dispose()
+rmSync(timeoutRoot, { recursive: true, force: true, maxRetries: 5 })
+
+const textWalks = walks
+await waitForPaths(latencyIndexer, latencyRoot)
+const latencyText = await call(latencyApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: latencyRoot, query: 'class Type' }, index: latencyIndexer })
+check(
+  'the text scan reuses the shared listing instead of a type walk',
+  latencyText.status === 200 && latencyText.json.total >= 5 && latencyText.json.pending === false && walks === textWalks,
+  `${String(latencyText.json.total)} hits, ${String(walks - textWalks)} type walk(s)`,
+)
+// A file the cached listing never saw must stay invisible to the text scan: if
+// `lib/text.js` walked the tree itself, this query would find the new class even
+// though the shared listing predates it.
+writeFileSync(join(latencyRoot, 'src', 'ExtraType.java'), 'package demo;\n\npublic class ExtraType {}\n')
+const afterListing = await call(latencyApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: latencyRoot, query: 'ExtraType' }, index: latencyIndexer })
+check(
+  'the text scan really scans the shared listing, not the tree',
+  afterListing.status === 200 && afterListing.json.total === 0,
+  `${String(afterListing.json.total)} hit(s) for a file the listing never saw`,
+)
+check(
+  'stats counts walks, reconciles and prunes',
+  ['walks', 'reconciles', 'prunes', 'skipped', 'lastWalkMs', 'roots', 'inFlight'].every((key) => key in latencyIndexer.stats()),
+  JSON.stringify(latencyIndexer.stats()),
+)
+latencyIndexer.forget(latencyRoot)
+rmSync(latencyRoot, { recursive: true, force: true, maxRetries: 5 })
+
+// Disabling the plugin must also stop a walk that is already running, or it keeps
+// parsing for up to the walk budget and writes a cache the next session trusts.
+const abortRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-abort-'))
+const abortCache = join(tmpdir(), `dsh-idea-abort-cache-${String(process.pid)}`)
+writeFileSync(join(abortRoot, 'Slow.java'), 'package demo;\n\npublic class Slow {}\n')
+let abortWalkStarted = false
+async function abortCollect(root, limit, options) {
+  abortWalkStarted = true
+  await new Promise((done) => setTimeout(done, 600))
+  return await collect(root, limit, options)
+}
+const abortIndexer = createIndexer({ cacheDirectory: abortCache, collect: abortCollect })
+void abortIndexer.start(abortRoot)
+const abortDeadline = Date.now() + 5000
+while (!abortWalkStarted && Date.now() < abortDeadline) await new Promise((done) => setTimeout(done, 20))
+abortIndexer.dispose()
+await new Promise((done) => setTimeout(done, 1200))
+const abortFiles = existsSync(abortCache) ? readdirSync(abortCache).filter((name) => name.endsWith('.json') && !name.endsWith('.files.json')) : []
+check('a disposed indexer writes no cache from a walk it started', abortWalkStarted && abortFiles.length === 0, JSON.stringify(abortFiles))
+rmSync(abortRoot, { recursive: true, force: true, maxRetries: 5 })
+
+// A cache restored from disk is older than the edits made while the plugin was
+// off, so the first reconcile after loading it must be a full stat walk — a
+// rename is invisible to the name-set pass until the twelfth round.
+const reopenRoot = mkdtempSync(join(tmpdir(), 'dsh-idea-reopen-'))
+const reopenCache = join(tmpdir(), `dsh-idea-reopen-cache-${String(process.pid)}`)
+writeFileSync(join(reopenRoot, 'Before.java'), 'package demo;\n\npublic class Before {}\n')
+const firstIndexer = createIndexer({ cacheDirectory: reopenCache })
+await firstIndexer.start(reopenRoot, { full: true })
+firstIndexer.dispose()
+rmSync(join(reopenRoot, 'Before.java'), { force: true })
+writeFileSync(join(reopenRoot, 'Renamed.java'), 'package demo;\n\npublic class Renamed {}\n')
+const secondIndexer = createIndexer({ cacheDirectory: reopenCache })
+await secondIndexer.start(reopenRoot)
+const renamed = await secondIndexer.search(reopenRoot, 'Renamed')
+const beforeGone = await secondIndexer.search(reopenRoot, 'Before')
+check(
+  'a reloaded cache is reconciled in full before the first answer',
+  renamed.state === 'ready' && renamed.total === 1 && beforeGone.total === 0,
+  `${String(renamed.total)} renamed, ${String(beforeGone.total)} stale`,
+)
+secondIndexer.dispose()
+rmSync(reopenRoot, { recursive: true, force: true, maxRetries: 5 })
 
 // ---- P2: the whole-file read behind an `idea-file` tab ----------------------
 console.log('index file:')
@@ -418,6 +662,10 @@ check('match-case is honoured', (await searchText(textRoot, { query: 'hello worl
 check('a regular expression is supported', (await searchText(textRoot, { query: '未获取到.{4}对象', regex: true })).total === 2)
 check('a query with no hits is empty, not an error', (await searchText(textRoot, { query: 'zzqx-none' })).total === 0)
 const textApi = createApi({ get: () => undefined }, '/dsh-idea-plugin/api', indexer)
+// The scan reuses the "Go to File" listing, so a cold root answers `building` first.
+const coldText = await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: textRoot, query: 'Hello world' } })
+check('a cold text scan answers building instead of walking', coldText.status === 200 && coldText.json.pending === true && coldText.json.state === 'building', JSON.stringify(coldText.json))
+await waitForPaths(indexer, textRoot)
 const textReply = await call(textApi, { url: '/dsh-idea-plugin/api/index/text', body: { root: textRoot, query: 'Hello world' } })
 check('POST /index/text answers with matches', textReply.status === 200 && textReply.json.total === 1, JSON.stringify(textReply.json))
 check('POST /index/text reports the scan', textReply.status === 200 && textReply.json.files >= 2 && typeof textReply.json.ms === 'number', JSON.stringify(textReply.json))
@@ -490,6 +738,15 @@ check(
   onlyClasses.status === 200 && onlyClasses.json.results.every((row) => row.kind === 'class'),
   JSON.stringify(onlyClasses.json.results),
 )
+// "Go to File" shares one listing; a cold root answers `building` and the panel
+// asks again, so warm it the way the panel does before paging.
+const coldFiles = await call(pageApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: pageRoot, query: 'Alpha' }, index: pageIndexer })
+check(
+  'a cold file search answers building instead of walking',
+  coldFiles.status === 200 && coldFiles.json.pending === true && coldFiles.json.state === 'building',
+  JSON.stringify(coldFiles.json),
+)
+await waitForPaths(pageIndexer, pageRoot)
 const filePage = await call(pageApi, { url: '/dsh-idea-plugin/api/index/files', body: { root: pageRoot, query: 'Alpha', limit: 1, offset: 0 }, index: pageIndexer })
 check(
   'the file search pages the walk and ranks by name',

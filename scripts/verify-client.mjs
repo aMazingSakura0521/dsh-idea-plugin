@@ -960,6 +960,47 @@ try {
 }
 check('the Text view searches file contents and opens a hit on its line', textError === '', `${textError} | text=${textText.slice(-300)} | calls=${JSON.stringify(textCalls.map((call) => call.body))}`)
 
+// A cold workspace: the host answers /index/files and /index/text with `pending`
+// while it walks the tree, so the view must ask again instead of showing "no
+// files" once and stopping (the walk used to happen inside the request).
+let pendingError = ''
+let pendingFirst = ''
+const fileReplyBefore = replies['/index/files']
+try {
+  let fileCalls = 0
+  replies['/index/files'] = async () => {
+    fileCalls += 1
+    if (fileCalls === 1) return { state: 'building', pending: true, results: [], total: 0, truncated: false, ms: 0 }
+    return { state: 'ready', pending: false, results: [{ file: 'src/Cold.java', size: 3, mtimeMs: 1, score: 900 }], total: 1, truncated: false, ms: 1 }
+  }
+  const panel = await mount(panelBody.Component, panelProps)
+  const segment = button(panel.node, 't:filesTab')
+  if (segment === undefined) pendingError = 'no Files segment'
+  else {
+    segment.props.onClick()
+    const withInput = await panel.settle()
+    const input = nodes(withInput).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:filePlaceholder')
+    if (input === undefined) pendingError = 'no file search input'
+    else {
+      input.props.onChange({ target: { value: 'Cold' } })
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 320))
+      const first = await panel.settle()
+      pendingFirst = text(first)
+      if (pendingFirst.includes('t:noFiles')) pendingError = 'the view gave up while the host was still walking'
+      await new Promise((resolve) => setTimeout(resolve, 900))
+      const later = text(await panel.settle())
+      if (pendingError === '' && !/Cold\.java/.test(later)) pendingError = `the re-poll never rendered the listing: ${later.slice(-160)}`
+      else if (fileCalls < 2) pendingError = `only ${String(fileCalls)} request(s)`
+    }
+  }
+} catch (cause) {
+  pendingError = String(cause && cause.message ? cause.message : cause)
+} finally {
+  replies['/index/files'] = fileReplyBefore
+}
+check('a cold file listing is polled instead of reported as empty', pendingError === '', `${pendingError} | first=${pendingFirst.slice(-160)}`)
+
 // Search Everywhere: the double-Shift gesture opens the panel in the merged
 // view, and typing there groups classes, files and recent files together.
 let everywhereError = ''
@@ -1028,6 +1069,47 @@ try {
   catchUpError = String(cause && cause.message ? cause.message : cause)
 }
 check('a panel that mounts after the gesture still lands on the merged view', catchUpError === '', `${catchUpError} | text=${catchUpText.slice(-200)}`)
+
+// A cold workspace answers the class half with `state: 'building'` and no rows.
+// The merged view has to keep asking until the index is ready; polling on the file
+// flag alone left the Classes group empty for ever.
+let classPollError = ''
+let classPolls = 0
+try {
+  disposeAll()
+  const readySearch = replies['/index/search']
+  replies['/index/search'] = async () => {
+    classPolls += 1
+    return classPolls === 1
+      ? { state: 'building', progress: 0, rebuilding: true, results: [], total: 0 }
+      : readySearch
+  }
+  try {
+    dispatchKey({ key: 'Shift', shiftKey: true })
+    dispatchKey({ key: 'Shift', shiftKey: true })
+    const panel = await mount(panelBody.Component, panelProps)
+    let node = await panel.settle()
+    const box = nodes(node).find((candidate) => candidate.type === 'input' && candidate.props.placeholder === 't:everywherePlaceholder')
+    if (box === undefined) classPollError = 'the merged view did not open'
+    else {
+      box.props.onChange({ target: { value: 'Hello' } })
+      await panel.settle()
+      await new Promise((resolve) => setTimeout(resolve, 380))
+      node = await panel.settle()
+      const whileBuilding = text(node)
+      await new Promise((resolve) => setTimeout(resolve, 900))
+      node = await panel.settle()
+      if (whileBuilding.includes('HelloService')) classPollError = 'a building reply already rendered class rows'
+      else if (!text(node).includes('HelloService')) classPollError = `the merged view never retried the class half (${String(classPolls)} request(s))`
+      else if (classPolls < 2) classPollError = `the class half was asked once only (${String(classPolls)})`
+    }
+  } finally {
+    replies['/index/search'] = readySearch
+  }
+} catch (cause) {
+  classPollError = String(cause && cause.message ? cause.message : cause)
+}
+check('the merged view retries a class half that is still building', classPollError === '', classPollError)
 
 // Coming back to the panel: switching tabs unmounts it, and the panel is
 // supposed to restore the search the user left — including its rows, without

@@ -301,6 +301,41 @@ reconcile; four concurrent searches run one walk (`watches` measured at 15.07 s
 today); a truncated walk leaves the entry count unchanged; the Text tab answers from
 the shared listing in ≤ 500 ms on this corpus instead of 8.2 s.
 
+**Shipped (1.2.0), measured on the 40,472-file corpus:** warm query 507–680 ms
+(p95 639, ten queries, `walks` unchanged), down from 7.3–8.4 s; a fresh process
+with the 27 MiB cache answers in 844 ms (178–279 ms of that is the cache parse, the
+rest is the scoring P1 will remove); `/index/files` and `/index/text` answer
+`pending` in 0–1 ms instead of walking 1.8–2.4 s and 8.2 s; one reconcile per root
+under a 16-keystroke burst and four concurrent starts (mutation-probed: removing the
+single-flight makes those two checks fail). Four deviations from the text above were
+taken deliberately: the per-request `qid` was dropped (each keystroke already runs in
+its own effect and a superseded reply is discarded by its `alive` flag, so the echo
+had no consumer); `warmWorkspaces` stayed (it covers the project open right now,
+which `roots.json` cannot know, and single-flight makes the overlap free); the
+resolved-`root` reply is returned, but the panel still keys its remembered page on
+the requested root plus the session id, because crossing a session already
+invalidates the page; and `/git/status` is still requested on mount — deferring it
+is P4 work, and it is 362 ms on a repository, not part of this complaint.
+
+**Before merge, two high-reasoning reviewers walked the diff** (one for semantics,
+one adversarial). Six findings were real and are fixed, each with a check that fails
+when the guard is reverted (mutation probes, `FAIL` lines recorded in the commit):
+
+| Finding | Fix | Probe that fails without it |
+|---|---|---|
+| The name-set guard only checked `truncated`, so a **timed-out** readdir listing (`listPaths` reports that as `timedOut` with `truncated: false`) deleted live rows and persisted the loss | `completeListing(listed)` gates every merge: `truncated`, `timedOut`, `skipped > 0`; `persistFileList` stores all three so the next session rehydrates them | restoring `if (all.truncated === true)` → `FAIL a timed-out listing merges and never prunes —1 row(s), prunes 2` |
+| `/index/text` dropped `listing.truncated`, so `partial` was always false | pass it through to `searchText` | the text-section check reads `partial` from the reply |
+| The merged view polled on the file flag only, so a cold root's Classes group stayed empty for ever | `waiting` also honours class `building`/`rebuilding` | `FAIL the merged view retries a class half that is still building — the merged view never retried the class half (1 request(s))` |
+| A failed re-poll left the spinner up for ever (`waiting` was never reset) | `waiting = false` in all three catches | covered by the existing spinner checks plus the new re-poll check |
+| `addFiles` mutated the entries array in place, so `graphFor`'s identity memo served a graph missing the new types | build a new array | hierarchy checks after a name-set reconcile |
+| Disabling the plugin kept the walk running and still wrote a cache | `AbortController` per reconcile, `closed` set, `forget()` aborts | `FAIL a disposed indexer writes no cache from a walk it started` |
+
+Two smaller ones followed the review: the first reconcile after a restart is now a
+full stat walk (`loadCache` sets `sinceFull`), so a rename made while the plugin was
+off is seen at once; and `searchFiles` reports query time (`ms`) plus `listMs` for the
+listing walk instead of claiming the walk was the query. Both walkers (`collect`,
+`list`) are injectable for tests.
+
 ### P1 — precomputed scoring columns, a superset gate and top-k
 
 *Effort: 1.5 days. Ships as 1.3.0. This is what makes typing feel instant.*

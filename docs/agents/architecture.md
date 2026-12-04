@@ -45,6 +45,35 @@ through `connection.requestRejection` and fails closed when the service is absen
   subtypes, 16 depth levels, 60 recent files per root, 50 roots.
 - `fs.watch` is recursive on Windows/macOS; Linux polls. One long-lived watcher,
   never two.
+- **A query must never walk the tree** (`docs/PERFORMANCE.md` §7 P0). `search()` and
+  `searchFiles()` answer from memory and call `requestReconcile()`; a cold root
+  answers `state: 'building'` / `pending: true` and the panel polls again. One
+  reconcile per root: `reconcile()` registers its promise in `reconciles` *before*
+  the first await, so a keystroke burst, `/index/start`, a watcher flush and the
+  five-minute timer share one walk. `announce()` is the fire-and-forget form the
+  routes use.
+- `paths(root)` hands the "Go to File" listing to the Text scan so it does not walk
+  again; it answers `pending` while the first listing is being built.
+- A truncated or timed-out walk (`truncated`, `timedOut`, or `skipped > 0`) makes
+  the build **merge** (`build(root, files, { prune: false })`) — never prune. The
+  only entry point is `completeListing(listed)`; a guard that checks `truncated`
+  alone loses the rows of every timed-out listing. Rows are only deleted by a
+  complete walk. `stats()` exposes
+  `{ walks, reconciles, prunes, skipped, lastWalkMs, roots, inFlight }` for the
+  suites.
+- `reconcile()` is abortable: it creates an `AbortController`, passes its signal to
+  the walk, the listing and `build`, and `forget()`/`dispose()` abort it and mark the
+  root `closed` so a late walk cannot repopulate a map or write a cache.
+  `start(root, { force: true })` re-reads the listing instead of reusing the 60 s
+  cache.
+- Search replies measure the query (`ms`), not the walk (`scanMs`/`scoreMs` for the
+  type search, `listMs` for `searchFiles`).
+  `createIndexer({ collect, list })` injects the two walkers so a test can count
+  walks or hand over a truncated/timed-out listing without a huge fixture.
+- After a restart the first reconcile is always a full stat walk (`loadCache` sets
+  `sinceFull` to `FULL_WALK_EVERY`), so renames made while the plugin was off are
+  seen at once; the name-set path only covers changes the watcher reported.
+
 
 ## Hierarchy
 

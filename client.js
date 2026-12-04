@@ -1843,6 +1843,9 @@ window.__ModuleLoader__.load({
         if (view !== 'files') return undefined
         let alive = true
         let timer
+        // While the host reports `pending` the listing is still being walked, so
+        // the view keeps its spinner instead of flashing "no files".
+        let waiting = false
         const run = async () => {
           setSearching(true)
           setError('')
@@ -1854,14 +1857,22 @@ window.__ModuleLoader__.load({
               limit: filePageSize,
             })
             if (!alive) return
+            waiting = data.pending === true
             setFileResults(data.results ?? [])
             setFileTotal(data.total ?? 0)
             setFileTruncated(data.truncated === true)
             setFileActive(0)
+            // The host answers `pending` on a cold root instead of walking inside
+            // the request (that walk was 1.8–2.4 s), so ask again until the
+            // background walk lands.
+            if (waiting) timer = setTimeout(() => { void run() }, BUILD_POLL_MS)
           } catch (cause) {
+            // A failed re-poll must not leave the spinner up for ever: `waiting`
+            // is only cleared by a successful reply otherwise.
+            waiting = false
             if (alive) setError(String(cause.message || cause))
           } finally {
-            if (alive) setSearching(false)
+            if (alive && !waiting) setSearching(false)
           }
         }
         timer = setTimeout(() => { void run() }, DEBOUNCE_MS)
@@ -1958,7 +1969,9 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (view !== 'everywhere') return undefined
         let alive = true
-        const timer = setTimeout(() => {
+        let poll
+        let waiting = false
+        const run = () => {
           setEverywhereBusy(true)
           const needle = everywhereQuery.trim()
           const tasks = [post('/recent/list', { root, sessionId, limit: RECENT_KEPT })]
@@ -1978,13 +1991,24 @@ window.__ModuleLoader__.load({
                 state: classData?.state ?? 'ready',
               })
               setEverywhereActive(0)
+              // Ask again while either half is still short of data: the file half
+              // answers `pending` while the workspace walk runs, and the class half
+              // answers `building`/`rebuilding` until the index catches up. Polling
+              // on the file flag alone left the Classes group empty with no retry.
+              waiting = fileData?.pending === true || classData?.state === 'building' || classData?.rebuilding === true
+              if (waiting) poll = setTimeout(run, BUILD_POLL_MS)
             })
-            .catch((cause) => { if (alive) setError(String(cause.message || cause)) })
-            .finally(() => { if (alive) setEverywhereBusy(false) })
-        }, DEBOUNCE_MS)
+            .catch((cause) => {
+              waiting = false
+              if (alive) setError(String(cause.message || cause))
+            })
+            .finally(() => { if (alive && !waiting) setEverywhereBusy(false) })
+        }
+        const timer = setTimeout(run, DEBOUNCE_MS)
         return () => {
           alive = false
           clearTimeout(timer)
+          clearTimeout(poll)
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [view, everywhereQuery, root, sessionId, nonce])
@@ -2079,24 +2103,34 @@ window.__ModuleLoader__.load({
           return undefined
         }
         let alive = true
-        const timer = setTimeout(() => {
+        let poll
+        // Keeps the scan spinner up across the re-polls of a cold listing.
+        let waiting = false
+        const run = () => {
           setTextBusy(true)
           post('/index/text', { root, sessionId, query: needle, caseSensitive: textCase, regex: textRegex })
             .then((data) => {
               if (!alive) return
+              waiting = data.pending === true
               setTextReply(data)
               setTextActive(0)
+              // Cold root: the host starts the workspace walk and answers `pending`
+              // rather than scanning nothing, so ask again when it lands.
+              if (waiting) poll = setTimeout(run, BUILD_POLL_MS)
             })
             .catch((cause) => {
+              waiting = false
               if (!alive) return
               setTextReply(null)
               setError(String(cause.message || cause))
             })
-            .finally(() => { if (alive) setTextBusy(false) })
-        }, TEXT_DEBOUNCE_MS)
+            .finally(() => { if (alive && !waiting) setTextBusy(false) })
+        }
+        const timer = setTimeout(run, TEXT_DEBOUNCE_MS)
         return () => {
           alive = false
           clearTimeout(timer)
+          clearTimeout(poll)
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [view, textQuery, textCase, textRegex, root, sessionId, nonce])

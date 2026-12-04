@@ -6,6 +6,39 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-04
+
+### Changed
+
+- **A query no longer walks the workspace.** On a 40,472-file repository a class
+  search took 7.3–8.4 s because every query listed and stat'ed every file before
+  scoring. The index now answers from memory and reconciles behind the answer: the
+  same query returns in 507–680 ms, a freshly started process in 844 ms (178–279 ms
+  of which is reading the 27 MiB cache), and the walk runs once per root in the
+  background instead of once per keystroke.
+- **A cold workspace answers immediately.** The first query returns
+  `state: 'building'` with an empty list and the panel keeps polling, instead of
+  holding the request open for the whole walk.
+- **Files and Text stop walking their own trees.** "Go to File" and "Find in path"
+  share one listing with the type index (the Text scan used to walk the tree a second
+  time — 8.2 s on this corpus) and answer `pending` while it is being built.
+- **One reconcile per root.** A burst of keystrokes, four concurrent starts, a
+  watcher flush and the five-minute timer all share a single walk; the reconcile is
+  registered before it starts, so concurrent callers cannot each start one.
+- **A truncated walk never deletes rows.** When the walk hits its file cap or its
+  time budget, the build merges instead of pruning, so an interrupted scan cannot
+  drop declarations from the index; a complete walk still removes deleted files.
+- **The index reports its own cost.** `stats()` exposes walks, reconciles, prunes and
+  the last walk time, and the search reply now carries the query time in `ms` with
+  `scanMs`/`scoreMs` instead of returning the walk time.
+
+### Fixed
+
+- Two writers could pick the same temporary cache name; the temp file name now
+  includes a counter as well as the process id.
+- `collect` retries once on `EPERM`/`EBUSY` (Windows antivirus and indexers hold
+  handles briefly) instead of dropping a file from the index for a whole scan.
+
 ## [1.1.1] — 2026-12-03
 
 ### Changed

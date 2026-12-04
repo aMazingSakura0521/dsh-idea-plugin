@@ -426,6 +426,16 @@ project indexes in about 135 s. The file-name index is cached separately
 (`<sha1(root)>.files.json`, refreshed in the background) so typing in the Files
 view does not re-walk a large tree.
 
+**A query never walks the tree.** On a 40,472-file repository a search used to list
+and stat every file before scoring anything, which took 7.3–8.4 s. The index now
+answers from memory (507–680 ms on that corpus) and reconciles with the filesystem
+behind the answer — one walk per root, shared by every keystroke, by "Go to File"
+and by "Find in path", and it runs at most once per burst. A cold workspace answers
+`building` at once instead of holding the request open, and a walk that hits its
+file cap or time budget merges instead of pruning, so an interrupted scan cannot
+drop declarations. The numbers and the remaining phases are in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
 ## Security and privacy
 
 - **Authenticated** — every request goes through the Host's own fence,
